@@ -1,0 +1,1770 @@
+---
+title: "TFM: Modeling and Analysis"
+author:
+  - name: Olivia Blantz
+    affiliations:
+      - name: University Carlos III, Madrid
+        department: Master in Computational Social Science
+editor: visual
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    code-fold: show
+    theme: sandstone
+    highlight-style: haddock
+    embed-resources: true
+---
+
+# Modeling and Cluster Analysis
+
+# Introduction
+
+This script documents the modeling, clustering, and analysis for the my TFM project for the Master's in Computational Social Science at the University Carlos III. It's goal is to examine retail and facility diversity and it's relationship with demographics and built-environment variables in Madrid, Spain. Specifically, it will focus on comparing Madrid findings to the 2024 Gómez-Varo et al. paper "Unraveling *retail diversity through its spatial relationship with social vulnerability and tourism pressures in Barcelona"*. Modeling and cluster analysis in this script is a best attempt to apply the analysis of Gómez-Varo et al. to Madrid data, with city-specific extensions.
+
+# Table of Contents
+
+[1. Variable Comparison and CFMIX Distribution]
+
+[2. Quasi-Binomial Modeling: The Madrid Gómez-Varo et al. Equivalent]
+
+[3. Clustering Analysis and Comparison]
+
+[4. Extension: Spatial Regression]
+
+[5. Table Preparation - Final Model Comparison]
+
+# Set-Up
+
+```{r set-up}
+library(tidyverse)
+library(sf)
+library(here)
+library(cluster)
+library(ggplot2)
+library(knitr)
+library(sandwich)
+library(lmtest)
+library(moments) 
+library(cluster)
+library(factoextra)
+library(viridis)
+library(patchwork)
+library(spdep) 
+library(spatialreg)
+library(GWmodel)
+library(broom)
+library(car)
+
+set.seed(42)
+```
+
+The modeling and mapping data is loaded.
+
+```{r load-data}
+features <- read_csv(here("outputs", "features_sec.csv"))
+
+secciones <- st_read(
+  here::here("DATA", "Secciones_Censales", "SECCIONES_CENSALES.shp"),
+  quiet = TRUE
+) |>
+  mutate(cod_seccio = sprintf("%05d", as.integer(COD_SECCIO))) |>
+  group_by(cod_seccio) |>
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+dat_sf <- secciones |>
+  inner_join(features, by = "cod_seccio") #spatial
+
+#original covariates
+covars <- c("commercial_ratio", "densidad_pob", "accessibility",
+            "contact_opportunity", "ivu_agregado", "pct_viviendas_tur")
+```
+
+A function to check for VIF collinearity is defined for later analysis.
+
+```{r vif-funx}
+check_vif <- function(model, label = "") {
+  vifs <- car::vif(model)
+  vif_tbl <- tibble::tibble(
+    predictor = names(vifs),
+    VIF       = round(vifs, 2),
+    concern   = dplyr::case_when(
+      vifs >= 10 ~ "severe",
+      vifs >= 5  ~ "moderate",
+      TRUE       ~ "ok"
+    )
+  ) |> dplyr::arrange(dplyr::desc(VIF))
+  
+  cat("=== VIF check:", label, "===\n")
+  print(vif_tbl)
+  cat("\nMax VIF:", round(max(vifs), 2), "\n")
+  invisible(vif_tbl)
+}
+```
+
+# 1. Variable Comparison and CFMIX Distribution
+
+## 1.1 Variable Comparison Tables
+
++-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------+------------------+-------------------------------------------------------------------------------------------------------------------------+-----------------------+
+| Outcome Variables                         | Gómez-Varo et al. Variable                                                                                                                | Madrid Variable  | Source                                                                                                                  | Divergence            |
++===========================================+===========================================================================================================================================+==================+=========================================================================================================================+=======================+
+| CFMIX (commercial and facility mix index) | Shannon entropy normalized by ln(n); where n = total number of activity types (17)                                                        | `cfmix_fixed`    | Barcelona: Barcelona OpenData 2019 + Camerdata 2020 + AMB Facility Dataset 2019                                         | Identical Methodology |
+|                                           |                                                                                                                                           |                  |                                                                                                                         |                       |
+|                                           |                                                                                                                                           |                  | Madrid: Madrid City Council Open Data Portal: Censo de Locales (April 2024) + Equipamientos Municipales (February 2026) |                       |
++-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------+------------------+-------------------------------------------------------------------------------------------------------------------------+-----------------------+
+| Activity Weights                          | (n activity type X) / (N total); where n = count of establishments in category X, and N = the total number of establishments in the tract | `pct_<cateogry>` | Barcelona: Barcelona Open Data 2019 + Camerdata 202 + AMB Facility Dataset 2019                                         | Identical methodology |
+|                                           |                                                                                                                                           |                  |                                                                                                                         |                       |
+|                                           |                                                                                                                                           |                  | Madrid: Madrid City Council Open Data Portal: Censo de Locales (April 2024) + Equipamientos Municipales (February 2026) |                       |
++-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------+------------------+-------------------------------------------------------------------------------------------------------------------------+-----------------------+
+
+: Barcelona vs Madrid - Outcome Variable Comparison Table
+
++----------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
+| Built Environment Variable | Gómez-Varo et al.                                                                                                                                                                                                                   | Madrid Variable                                                                                            | Source                                                                                                                  | Divergence                                                                                                                                   |
++============================+=====================================================================================================================================================================================================================================+============================================================================================================+=========================================================================================================================+==============================================================================================================================================+
+| Commercial Ratio           | Percentage of commercial use of built surface (block-level with a spatial join (mean) to census tract.                                                                                                                              | `commercial_ratio`                                                                                         | Barcelona: Municipal Cadastre 2017                                                                                      | Identical methodology, replicated to best of ability given original calculation description.                                                 |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            | Madrid: The Spanish Cadastre Electronic Office, 2026                                                                    |                                                                                                                                              |
++----------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
+| Net Population Density     | Inhabitants/km²; quadtree grid (62.5m max resolution, min threshold 17 inhabitants), spatially joined (mean) to census tract                                                                                                        | `densidad_pob`: same units; direct calculation at section level                                            | Barcelona: Geo-referenced population of Catalonia, 2016 (IDESCAT)                                                       | Proxy, with some methodological differences.                                                                                                 |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            | Madrid: INE/Madrid Demographics Shapefile (section-level, 2025)                                                         | Gómez-Varo et al. uses a grid of population data aggregated to tracts; Madrid uses section-level population directly.                        |
++----------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
+| Accessibility              | Z-score composite; Components: public transport access (PPDIST) + pedestrian-oriented street design (street lighting, traffic-calmed areas)                                                                                         | `accessibility`                                                                                            | Barcelona: Barcelona City Council Data, 2019.                                                                           | Proxy.                                                                                                                                       |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            | 100×100m grid, spatial join (mean).                                                                                                                                                                                                 | Z-score composite; weighted distances to transport computed on a quadtree grid then aggregated to sections | Madrid: Madrid City Council Open Data.; Metro, Cercanías, EMT bus, and BiciMAD network.                                 | Barcelona uses a pre-built Barcelona-specific index (Gómez-Varo et al., Delclòs-Alió, and Miralles-Guasch, 2022).                            |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         | Due to data limitations, the Madrid version excludes pedestrian street-design components. Madrid uses the same TPDIST formula and weighting. |
++----------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
+| Contact Opportunity        | Z-score Composite.                                                                                                                                                                                                                  | `contact_opportunity`                                                                                      | Barcelona: Barcelona City Council, 2018.                                                                                | Proxy.                                                                                                                                       |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            | Five Indicators: Intersection density (“INTERSEC”), distance to specific meeting points, squares, and pocket parks. (“PPDIST”), the presence benches (“BENCHES”), distance to public Wi-Fi hotspots (“WFDIST”), betweenness (“BTW”) | Z-score Composite.                                                                                         | Madrid: Open Street Map for INTERSEC and PPDIST; locations for BENCHES taken from Madrid City Council Open Data Portal. | Both indices combine street-network features with pedestrian elements. Madrid uses INTERSEC, PPDIST, and BENCHES.                            |
+|                            |                                                                                                                                                                                                                                     |                                                                                                            |                                                                                                                         |                                                                                                                                              |
+|                            | 100×100m grid                                                                                                                                                                                                                       | 0.46 × z(intersection density, OSM) + 0.31 × z(park proximity, inverted) + 0.23 × z(bench density)         |                                                                                                                         |                                                                                                                                              |
++----------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
+
+: Barcelona vs Madrid - Built Environment Variables Comparison
+
++---------------------------+------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------+
+| Socioeconomic Variables   | Gómez-Varo et al.                                                                                                                              | Madrid Variable                                                                                                        | Source                                                                                                  | Divergence                                                                                                                       |
++===========================+================================================================================================================================================+========================================================================================================================+=========================================================================================================+==================================================================================================================================+
+| Urban Vulnerability Index | IUV (Index of Urban Vulnerability, scale 1 (low) - 10 (high). Measured on metropolitan statistical areas. Spatial join (mean) to census tract. | `IVU_agregado` (Madrid Vulnerability Index). Reported at district and neighborhood level, spatially joined to section. | Barcelona: Antón-Alonso and Porcel (2021), Institute of Regional and Metropolitan Studies of Barcelona. | Proxy.                                                                                                                           |
+|                           |                                                                                                                                                |                                                                                                                        |                                                                                                         |                                                                                                                                  |
+|                           |                                                                                                                                                |                                                                                                                        | Madrid: Madrid City Council, 2024.                                                                      | Barcelona combines poverty, ageing, immigration, residential degradation, residential concentration, and residential attraction. |
+|                           |                                                                                                                                                |                                                                                                                        |                                                                                                         |                                                                                                                                  |
+|                           |                                                                                                                                                |                                                                                                                        |                                                                                                         | Madrid combines 5 sub domains (social well-being, environment, education, economy, and health)                                   |
++---------------------------+------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------+
+| Tourist Accommodation     | \% tourist accommodation units / total housing units.                                                                                          | `pct_viviendas_tur`                                                                                                    | Barcelona: INE, 2020.                                                                                   | Identical source, with time-frame differences.                                                                                   |
+|                           |                                                                                                                                                |                                                                                                                        |                                                                                                         |                                                                                                                                  |
+|                           | Recorded at the census tract level                                                                                                             |                                                                                                                        | Madrid: INE, November 2024                                                                              |                                                                                                                                  |
++---------------------------+------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------+
+
+: Barcelona vs Madrid - Socioeconomic Variable Comparison
+
+| Madrid Specific Variable | Calculation | Source/Notes |
+|----|----|----|
+| Foreign-born share (`pct_extranjero`) | Share of inhabitants born outside Spain in a given census section. | INE: Madrid demographics (2025) |
+| Demographic Aging (`pct_envej`) | Share of the population over 65 in a given census section. | INE: Madrid demographics (2025) |
+| IVU sub categories (`ivu_bienestar`, `ivu_medio_ambiente`, `ivu_salud`, `ivu_economic`, `ivu_educacion`) | Each reported at district level, spatially joined to section. | Madrid City Council (2024) |
+| Household Income (`renta_hogar`) | Mean net household income in a given census section. | INE: Atlas de Renta (2023) |
+
+: Madrid Specific Extensions
+
+## 1.2 Barcelona's CFMIX Variable (Gómez-Varo et al.)
+
+### Gómez-Varo et al.'s Definition
+
+The Commercial and Facility Mix Index (CFMIX) is the dependent variable in Gómez-Varo et al.'s analysis. It is described as, ""an adaptation of traditional measures of entropy, such as those used to describe land-use mix" (page 285). It quantifies the evenness with which a census tract's activity is distributed across categorized activity types. A tract which is highly saturated with one activity type receives a low score, while a diverse tract receives a higher score. The index is bounded between 0 and 1.
+
+The formula for the CFMIX is defined by Gómez-Varo et al. on page 285 as:
+
+[Diversity (CFMIX)=−1⋅(ln(n)∑i=1n​pi​⋅ln(pi​)​)]{.underline}
+
+In this formula, p_i is the "proportion of the activity type i in the census tract considering all activities" and *n* is "the total number of activity types" (page 285–286).
+
+### Categories
+
+The CFMIX is computed across 17 activity categories which are reclassified from the existing more granular activity types. These 17 categories are: health and social assistance, education, food retail, convenience goods (non-food), personal services, personal equipment, household equipment, repairing, cleaning and maintenance services, cultural facilities, sports, leisure, restaurant and bars, finance, real estate, motor vehicle goods and services, and others (page 285). The reclassification, "drew inspiration from previous works conducted within the Barcelona context (Porta et al. 2012; Yoshimura, Kumakoshi, et al. 2021)" (page 285).
+
+### Data Sources
+
+Gómez-Varo et al.'s CFMIX integrates three data sources to cover Barcelona's conurbation (page 285). These are: Ground-level retail inventory of the City of Barcelona (Opendata BCN 2019), Census of Commercial Establishments of Catalonia (Camerdata 2020), and a facility dataset of the Metropolitan Area of Barcelona (AMB 2019). Opendata BCN represents retail venues within Barcelona's administrative limits. The Camerdata does the same for the adjacent municipalities of the conurbation. The AMB provides non-retail facilities which are not present in the Camerdata. The final merger was done so that, "only activities that were comparable across all municipalities in the conurbation were considered" (page 285), which produced the 17-category system.
+
+### Spatial Unit and Calculation
+
+The CFMIX is calculated at the census tract level, based on a point count (sum) aggregation of establishments per tract per category (Table 1, page 285). Once the per-category counts are summed for each tract, the proportions *p_i* are derived and the CFMIX formula applied. A complementary measure, the activity type weight (page 286), reports the share of each category in each tract. This is calculated as:
+
+[Activity type weight (%) = n activity type X / N]{.underline}
+
+In this formula, N is the total number of venues in the tract. These activity weights are used in Gómez-Varo et al.'s Table 4 to characterize what types of commerce define each cluster.
+
+### Sample and Distribution
+
+Gómez-Varo et al.'s analysis sample is n = 1666 census tracts (page 287). The reported overall diversity score is 0.71 for the full sample, as seen in Figure 3 of the original paper (page 289). Across the 5 examined clusters, the mean CFMIX values are 0.75 (cluster 1), 0.75 (cluster 2), 0.36 (cluster 3), 0.78 (cluster 4), and 0.60 (cluster 5). In the analysis section (page 287), the CFMIX variable is described as "bounded between 0 and 1" with a "concentration of values at the extremes". This motivated the choice of a generalized linear model with a binomial distribution and logistic link function.
+
+## Madrid's CFMIX Variable
+
+### Analysis and Visualization (of CFMIX)
+
+The CFMIX for Madrid is examined to observe it's behavior and compare to the Barcelona equivalent.
+
+```{r cfmix-stats}
+cfmix_stats <- features |>
+  filter(!is.na(cfmix_fixed), total_points >= 5) |>
+  summarise(
+    n              = n(),
+    mean           = mean(cfmix_fixed),
+    median         = median(cfmix_fixed),
+    sd             = sd(cfmix_fixed),
+    iqr            = IQR(cfmix_fixed),
+    min            = min(cfmix_fixed),
+    max            = max(cfmix_fixed),
+    p10            = quantile(cfmix_fixed, 0.10),
+    p25            = quantile(cfmix_fixed, 0.25),
+    p75            = quantile(cfmix_fixed, 0.75),
+    p90            = quantile(cfmix_fixed, 0.90),
+    skewness       = skewness(cfmix_fixed),
+    kurtosis       = kurtosis(cfmix_fixed),
+    n_zeros        = sum(cfmix_fixed == 0),
+    n_at_max       = sum(cfmix_fixed >= 0.99)
+  )
+
+cat("Madrid CFMIX distribution")
+print(cfmix_stats)
+```
+
+Barcelona's mean CFMIX was 0.71 Madrid's is 0.679. Madrid's has a slight left skew (-1.18)
+
+A table comparing to Barcelona's reported distribution to Madrid's shows the differences.
+
+```{r cfmix-comparison-table}
+comparison <- tribble(
+  ~Statistic,           ~`Barcelona (Gómez-Varo et al.)`,    ~`Madrid`,
+  "n (tracts)",         "1,666",              as.character(cfmix_stats$n),
+  "Mean CFMIX",         "0.71",               sprintf("%.3f", cfmix_stats$mean),
+  "Distribution shape", "Bounded with concentration at extremes",
+  if_else(cfmix_stats$skewness < -0.3,
+          "Left-skewed (concentrated near upper bound)",
+          if_else(cfmix_stats$skewness > 0.3,
+                  "Right-skewed",
+                  "Approximately symmetric"))
+)
+
+kable(comparison, caption = "Madrid CFMIX vs. Barcelona's CFMIX (Gómez-Varo et al.)")
+```
+
+Plots of Madrid's CFMIX distribution shape
+
+```{r mad-cfmix-dist-historgram}
+dat <- features |>
+  filter(!is.na(cfmix_fixed), total_points >= 5)
+
+# histogram with refs
+ggplot(dat, aes(x = cfmix_fixed)) +
+  geom_histogram(bins = 50, fill = "grey80", color = "grey40") +
+  geom_vline(xintercept = mean(dat$cfmix_fixed), 
+             linetype = "dashed", color = "#1f77b4", linewidth = 1) +
+  geom_vline(xintercept = 0.71, 
+             linetype = "dashed", color = "#d62728", linewidth = 1) +
+  annotate("text", x = mean(dat$cfmix_fixed) + 0.03, y = Inf, vjust = 2,
+           label = paste0("Madrid mean = ", round(mean(dat$cfmix_fixed), 2)),
+           color = "#1f77b4") +
+  annotate("text", x = 0.71 - 0.03, y = Inf, vjust = 4,
+           label = "Gómez-Varo et al. Barcelona mean = 0.71", color = "#d62728", hjust = 1) +
+  labs(title = "Distribution of CFMIX in Madrid",
+       subtitle = "Compared with Barcelona mean (Gómez-Varo et al.)",
+       x = "CFMIX (Shannon H / ln(17))",
+       y = "Number of tracts") +
+  theme_minimal(base_size = 12)
+
+ggsave(here("outputs", "cfmix_distribution.png"),
+       width = 10, height = 6, dpi = 300, bg = "white")
+
+# density plot
+ggplot(dat, aes(x = cfmix_fixed)) +
+  geom_density(fill = "grey80", color = "grey40", alpha = 0.5) +
+  geom_rug(alpha = 0.1) +
+  labs(title = "CFMIX density",
+       x = "CFMIX",
+       y = "Density") +
+  theme_minimal(base_size = 12)
+```
+
+This examines whether the number of observations drive our distribution shape. The hypothesis is that low establishment tracts may have a different CFMIX distribution than the high number tracks, which would contribute to the skew.
+
+```{r cfmix-establishment-plot}
+dat |>
+  mutate(point_bin = cut(total_points,
+                         breaks = c(0, 10, 25, 50, 100, 250, Inf),
+                         labels = c("5-10", "11-25", "26-50", "51-100", "101-250", "250+"))) |>
+  group_by(point_bin) |>
+  summarise(
+    n = n(),
+    mean_cfmix = round(mean(cfmix_fixed), 3),
+    sd_cfmix = round(sd(cfmix_fixed), 3),
+    .groups = "drop"
+  ) |>
+  kable(caption = "CFMIX by establishment count bin")
+
+# Visualize the relationship
+ggplot(dat, aes(x = total_points, y = cfmix_fixed)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  geom_smooth(method = "loess", color = "#d62728") +
+  scale_x_log10() +
+  labs(title = "CFMIX vs. Establishment Count",
+       x = "Total establishments per tract (log scale)",
+       y = "CFMIX") +
+  theme_minimal(base_size = 12)
+```
+
+CFMIX exhibits a hump-shaped relationship with establishment count. Diversity is constrained and highly unstable in the sparsest tracts, rises to a peak around 40–80 establishments, and declines gently among the most establishment-dense tracts. This is likely due to commercial specialization in those tracts. This plot generally supports the selection of the 5 establishment threshold.
+
+The spatial structure is also examined to see if the distribution is geographically clustered.
+
+```{r sections-cfmix-plot}
+sec_with_cfmix <- secciones |>
+  left_join(dat |> select(cod_seccio, cfmix_fixed), by = "cod_seccio")
+
+ggplot(sec_with_cfmix) +
+  geom_sf(aes(fill = cfmix_fixed), color = NA) +
+  scale_fill_viridis_c(name = "CFMIX", na.value = "grey90") +
+  labs(title = "Geographic distribution of CFMIX in Madrid",
+       subtitle = "Where does the shape of the distribution come from spatially?") +
+  theme_void(base_size = 12) +
+  theme(legend.position = "right")
+
+ggsave(here("outputs", "cfmix_geographic_distribution.png"),
+       width = 10, height = 10, dpi = 300, bg = "white")
+```
+
+The map shows that a higher FMIX score may be associated with more central census tracts.
+
+This activity categories analysis examines whether the number of categories in each track drive CFMIX distribution shape.
+
+```{r cat-cfmix-plot}
+dat |>
+  mutate(categories_bin = cut(n_categories,
+                            breaks = c(0, 4, 7, 10, 13, 17),
+                            labels = c("1-4", "5-7", "8-10", "11-13", "14-17"))) |>
+  group_by(categories_bin) |>
+  summarise(
+    n = n(),
+    mean_cfmix = round(mean(cfmix_fixed), 3),
+    sd_cfmix = round(sd(cfmix_fixed), 3),
+    .groups = "drop"
+  ) |>
+  kable(caption = "CFMIX by number of categories present in the tract")
+```
+
+CFMIX rises with the number of activity categories present in a tract, from 0.376 in tracts with only one to four categories to 0.789 in those with fourteen to seventeen. This is expected by construction, but the table shows the relationship is smooth and well-behaved rather than driven by a few extreme cases. The declining standard deviations across the middle bins confirm that CFMIX stabilizes as category richness grows. The smallest 1-4 bin, with both the lowest mean and the highest variance, are the same low-establishment tracts that motivate the minimum-establishment threshold.
+
+Here the table compares activity shares with the citywide means from Gómez-Varo et al. Table 4.
+
+```{r activity-share-varo}
+Varo_overall <- tribble(
+  ~category,                    ~ Varo_pct,
+  "restaurants_bars",           21.49,
+  "food_retail",                15.42,
+  "personal_services",          10.17,
+  "education",                  6.54,
+  "health",                     6.10,
+  "personal_equipment",         5.67,
+  "convenience_goods",          5.47,
+  "household_equipment",        5.13,
+  "repairing",                  4.23,
+  "real_estate",                3.81,
+  "cultural",                   3.49,
+  "finance",                    2.87,
+  "others",                     2.56,
+  "leisure",                    2.44,
+  "cleaning_services",          1.96,
+  "sports",                     1.46,
+  "motor_vehicle",              1.16
+)
+
+madrid_means <- dat |>
+  summarise(across(starts_with("pct_") & !starts_with("pct_comm_"),
+                   ~ round(mean(.x, na.rm = TRUE), 2))) |>
+  pivot_longer(everything(), names_to = "category", values_to = "madrid_pct") |>
+  mutate(category = str_remove(category, "^pct_"))
+
+category_comparison <- Varo_overall |>
+  left_join(madrid_means, by = "category") |>
+  mutate(difference = round(madrid_pct - Varo_pct, 2),
+         direction = case_when(
+           difference > 3  ~ "Madrid higher",
+           difference > 1  ~ "Madrid slightly higher",
+           difference < -3 ~ "Madrid lower",
+           difference < -1 ~ "Madrid slightly lower",
+           TRUE            ~ "Similar"
+         ),
+         direction = factor(direction, levels = c(
+           "Madrid higher", "Madrid slightly higher", "Similar",
+           "Madrid slightly lower", "Madrid lower"))) |>
+  arrange(direction, desc(difference))
+
+kable(category_comparison,
+      caption = "Citywide category shares: Madrid vs. Barcelona")
+```
+
+### CFMIX = 0, Analysis
+
+This locates the tracts with a CFMIX value of 0.
+
+```{r cfmix-0-id}
+zero_tract <- features |>
+  filter(total_points >= 5, cfmix_fixed == 0)
+
+zero_tract |>
+  select(cod_seccio, total_points, n_categories, shannon_h, cfmix_fixed,
+         starts_with("pct_") & !starts_with("pct_comm_")) |>
+  glimpse()
+```
+
+There is one identified tract, section 20049, with 5 points. All of these points are in education.
+
+```{r cfmix-0-info}
+zero_tract_info <- st_read(
+  here("DATA", "Secciones_Censales", "SECCIONES_CENSALES.shp"),
+  quiet = TRUE
+) |>
+  mutate(cod_seccio = sprintf("%05d", as.integer(COD_SECCIO))) |>
+  st_drop_geometry() |>
+  filter(cod_seccio %in% zero_tract$cod_seccio) |>
+  select(cod_seccio, COD_DIS, NOM_DIS, COD_BAR, NOM_BAR)
+
+print(zero_tract_info)
+```
+
+The section is Arcos neighborhood of the San Blas district.
+
+### CFMIX Difference Summary...
+
+The CFMIX diversity index in Madrid follows Gómez-Varo et al.'s calculation exactly. It is computed as Shannon entropy normalized by ln(17), where 17 is the number of activity categories. After filtering to tracts with at least 5 establishments, the variable ranges from 0 to 0.922 across 2,304 census tracts, with a mean of 0.68, median of 0.70, and IQR of 0.15. This distribution is comparable to the reported Barcelona mean of 0.71. The shape of Madrid's distribution is left-skewed. It has a heavy left tail, which extends toward lower-diversity tracts in Madrid. This shape differs slightly from Gómez-Varo et al.'s description of her Barcelona distribution as "bounded with concentration at the extremes" (Gómez-Varo et al. 2024, p. 287). Madrid's distribution exhibits concentration only at the upper end, with the lower tail more dispersed.
+
+The differences in mean and shape are likely attributable to documented structural factors. Analysis revealed differences in the cities activity types and commercial compositions. Furthermore, Madrid has larger peripheral and institutional outskirts relative to Barcelona's conurbation. Finally, data difference not only in sources but in years represented could contribute to these differences, as Madrid's data is from 2023-2026, and Barcelona's is from mostly from 2018-2020. The CFMIX in Madrid rises in sync with category richness, from a mean of 0.38 in tracts with 1-4 categories present, to 0.79 in tracts with 14-17 categories. This confirms that the index behaves as expected. The geographic distribution of CFMIX shows higher values concentrated in Madrid's inner ring, and central districts and lower values in peripheral and institutional areas.
+
+One tract in the analysis sample has CFMIX = 0 (cod_seccio 20049, Arcos neighborhood, San Blas-Canillejas district). This is an institutional zone where all five establishments fall within the education category. We retain this tract as a meaningful low-diversity section that is consistent with Jacob's style diversity theory.
+
+# 2. Quasi-Binomial Modeling: The Madrid Gómez-Varo et al. Equivalent
+
+## 2.1 Threshold Maps
+
+For modeling, a minimum threshold for the number of tracts in a section must be established. Here, the data is compared at different thresholds, with specific attention to the target variable (CFMIX score) as well as those tracts which are dropped from the data for not meeting the established minimum number of premises. The filtered data is mapped to see if geographical clustering of dropped tracts occurs, and the fractional logit model is run with the different filters to compare coefficient stability.
+
+A function is used to calculate data differences and map dropped tracts at the thresholds 3, 5, 7, and 10
+
+```{r flag-and-map-funx}
+flag_and_map <- function(threshold) {
+  
+  flagged_features <- features |>
+    mutate(
+      has_cfmix     = !is.na(cfmix_fixed),
+      enough_points = !is.na(total_points) & total_points >= threshold,
+      has_covars    = if_all(all_of(covars), ~ !is.na(.x)),
+      
+      filter_status = case_when(
+        !has_cfmix      ~ "dropped: no establishments",
+        !enough_points  ~ paste0("dropped: <", threshold, " establishments"),
+        !has_covars     ~ "dropped: missing covariate",
+        TRUE            ~ "kept"
+      )
+    )
+  
+  # join w geometry
+  sec_flagged <- secciones |>
+    left_join(flagged_features |> select(cod_seccio, filter_status),
+              by = "cod_seccio") |>
+    mutate(filter_status = replace_na(filter_status, "no data in features"))
+  
+  # summary
+  cat("\nThreshold =", threshold, "\n")
+  flagged_features |> count(filter_status) |> print()
+  
+  # threshold label
+  fill_values <- c(
+    "kept"                                                    = "grey85",
+    "dropped: no establishments"                              = "#fc8d59",
+    "dropped: missing covariate"                              = "#fee08b", 
+    "no data in features"                                     = "white"
+  )
+  fill_values[paste0("dropped: <", threshold, " establishments")] <- "#d73027"
+  
+  # map
+  p <- ggplot(sec_flagged) +
+    geom_sf(aes(fill = filter_status), color = NA) +
+    scale_fill_manual(values = fill_values, name = "Filter status") +
+    labs(
+      title    = paste0("Tracts dropped from CFMIX analysis: ", 
+                        threshold, " establishment threshold"),
+      subtitle = paste0("Total: ", nrow(sec_flagged), " tracts | ",
+                        sum(flagged_features$filter_status != "kept"),
+                        " dropped")
+    ) +
+    theme_void(base_size = 12) +
+    theme(legend.position = "right")
+  
+  ggsave(here("outputs", paste0("dropped_tracts_map_", threshold, ".png")),
+         plot = p, width = 10, height = 10, dpi = 300, bg = "white")
+  
+  return(p)
+}
+
+# all thresholds
+map_3  <- flag_and_map(3)
+map_5  <- flag_and_map(5)
+map_7 <- flag_and_map(7)
+map_10 <- flag_and_map(10)
+```
+
+```{r examine-threshold-maps}
+print(map_3)
+print(map_5) 
+print(map_7)
+print(map_10)
+```
+
+## 2.2 Quasi-Binomial Model: Threshold Analysis
+
+The following code examines how the model changes with the enforcement of different thresholds.
+
+### Threshold 3
+
+```{r t-3-data}
+covars <- c("commercial_ratio", "densidad_pob", "accessibility",
+            "contact_opportunity", "ivu_agregado", "pct_viviendas_tur")
+
+dat_3 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 3,
+         if_all(all_of(covars), ~ !is.na(.x)))
+
+nrow(dat_3)
+round(min(dat_3$cfmix_fixed), 3)
+round(max(dat_3$cfmix_fixed), 3)
+```
+
+With 3 establishment threshold the CFMIX falls between 0 – 0.922, with a total of 2321 observations
+
+The covariates are standardized.
+
+```{r t-3-standard}
+dat_3 <- dat_3 |>
+  mutate(across(all_of(covars), ~ as.numeric(scale(.x))))
+```
+
+The model at threshold = 3 is built.
+
+```{r t-3-model}
+m_3 <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + ivu_agregado + pct_viviendas_tur,
+  family = quasibinomial(link = "logit"),
+  data   = dat_3
+)
+
+m3_robust <- coeftest(m_3, vcov. = sandwich::vcovHC(m_3, type = "HC0"))
+
+print(m3_robust)
+#deviance expl
+round(1 - m_3$deviance / m_3$null.deviance, 3)
+```
+
+### Threshold 5
+
+The same process is repeated for the minimum premise threshold = 5.
+
+```{r t-5-data}
+dat_5 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         if_all(all_of(covars), ~ !is.na(.x)))
+
+nrow(dat_5)
+round(min(dat_5$cfmix_fixed), 3)
+round(max(dat_5$cfmix_fixed), 3)
+```
+
+There are 2272 observations, and the CFMIX variable has the same range from 0 - 0.922.
+
+The covariates are standardized.
+
+```{r t-5-standard}
+dat_5 <- dat_5 |>
+  mutate(across(all_of(covars), ~ as.numeric(scale(.x))))
+```
+
+The mode is built with the threshold = 5.
+
+```{r t-5-model}
+m_5 <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + ivu_agregado + pct_viviendas_tur,
+  family = quasibinomial(link = "logit"),
+  data   = dat_5
+)
+
+m5_robust <- coeftest(m_5, vcov. = sandwich::vcovHC(m_5, type = "HC0"))
+
+print(m5_robust)
+#deviance expl
+round(1 - m_5$deviance / m_5$null.deviance, 3)
+```
+
+### Threshold 7
+
+The same process is repeated for the minimum premise threshold = 7.
+
+```{r t-7-data}
+dat_7 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 7,
+         if_all(all_of(covars), ~ !is.na(.x)))
+
+nrow(dat_7)
+round(min(dat_7$cfmix_fixed), 3)
+round(max(dat_7$cfmix_fixed), 3)
+```
+
+There are 2,180 observations, and the range of the CFMIX variable shrinks to between 0.133 to 0.922.
+
+The covariates are standardized.
+
+```{r t-7-standard}
+dat_7 <- dat_7 |>
+  mutate(across(all_of(covars), ~ as.numeric(scale(.x))))
+```
+
+The model is built with threshold = 7.
+
+```{r t-7-model}
+m_7 <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + ivu_agregado + pct_viviendas_tur,
+  family = quasibinomial(link = "logit"),
+  data   = dat_7
+)
+
+m7_robust <- coeftest(m_7, vcov. = sandwich::vcovHC(m_7, type = "HC0"))
+
+print(m7_robust)
+#deviance expl
+round(1 - m_7$deviance / m_7$null.deviance, 3)
+```
+
+### Threshold 10
+
+Finally, the process is repeated with minimum establishment threshold of 10.
+
+```{r t-10-data}
+dat_10 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 10,
+         if_all(all_of(covars), ~ !is.na(.x)))
+
+nrow(dat_10)
+round(min(dat_10$cfmix_fixed), 3)
+round(max(dat_10$cfmix_fixed), 3)
+```
+
+There are 2,065 observations, and the minimum CFMIX increases again, leading to a range of 0.149-0.922.
+
+The covariates are scaled.
+
+```{r t-10-standard}
+dat_10 <- dat_10 |>
+  mutate(across(all_of(covars), ~ as.numeric(scale(.x))))
+```
+
+The model is built for the threshold = 10.
+
+```{r t-10-model}
+m_10 <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + ivu_agregado + pct_viviendas_tur,
+  family = quasibinomial(link = "logit"),
+  data   = dat_10
+)
+
+m10_robust <- coeftest(m_10, vcov. = sandwich::vcovHC(m_10, type = "HC0"))
+
+print(m10_robust)
+#deviance expl
+round(1 - m_10$deviance / m_10$null.deviance, 3)
+```
+
+## 2.3 Table: Threshold Comparison
+
+Here, a threshold comparison table is built with a helper function to extract a tidy row for each given model,
+
+```{r models-threshold-comparison-table}
+extract_results <- function(model, threshold) {
+  
+  # robust SEs
+  robust <- coeftest(model, vcov. = sandwich::vcovHC(model, type = "HC0"))
+  
+  # 1 row per predictor
+  results <- tibble(
+    predictor = rownames(robust),
+    estimate  = robust[, "Estimate"],
+    p_value   = robust[, "Pr(>|z|)"]
+  ) |>
+    filter(predictor != "(Intercept)") |>
+    mutate(
+      # significance 
+      sig = case_when(
+        p_value < 0.001 ~ "***",
+        p_value < 0.01  ~ "**",
+        p_value < 0.05  ~ "*",
+        p_value < 0.1   ~ ".",
+        TRUE            ~ ""
+      ),
+      # format estimate with stars
+      cell = paste0(round(estimate, 3), sig),
+      threshold = paste0("t=", threshold)
+    ) |>
+    select(predictor, threshold, cell)
+  
+  # extract ind. model diagnostics
+  diagnostics <- tibble(
+    predictor = c("N (tracts)",
+                  "Deviance explained"),
+    threshold = paste0("t=", threshold),
+    cell = c(
+      as.character(nobs(model)),
+      as.character(round(1 - model$deviance / model$null.deviance, 3))
+    )
+  )
+  
+  bind_rows(results, diagnostics)
+}
+
+all_results <- bind_rows(
+  extract_results(m_3,  3),
+  extract_results(m_5,  5),
+  extract_results(m_7,  7),
+  extract_results(m_10, 10)
+)
+
+# columns as thresholds, rows as predictors
+comparison_table <- all_results |>
+  pivot_wider(names_from = threshold, values_from = cell) |>
+  mutate(predictor = factor(predictor, levels = c(
+    "commercial_ratio", "densidad_pob", "accessibility",
+    "contact_opportunity", "ivu_agregado", "pct_viviendas_tur",
+    "N (tracts)", "Deviance explained"
+  ))) |>
+  arrange(predictor)
+
+# display kable
+kable(comparison_table,
+      caption = "Coefficient stability across establishment thresholds. Sig codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.1")
+
+#save 
+write_csv(comparison_table, here("outputs", "threshold_sensitivity_table.csv"))
+```
+
+### Analysis
+
+Upon comparison, a few principal patterns emerged. Density was the most robust predictor, remaining highly significant and stable across all four thresholds. Vulnerability shows similar stability, remaining negative and significant across all establishment thresholds. Its magnitude shrinks as the threshold rises.
+
+Accessibility is significant at the two lower thresholds. Contact opportunity has opposite effects, significant at t = 7 and t = 10.
+
+Tourism is the most threshold-sensitive predictor. Its coefficient flips from significantly positive at t=3 to slightly negative at t=10. Commercial ratio is consistently non-significant across all thresholds, in contrast to the Barcelona findings, where it was a positive and significant predictor.
+
+The model fit varies slightly across thresholds, with the deviance explained falling.
+
+### Threshold Decision
+
+A minimum establishment threshold is not explicitly stated in the Gómez-Varo et al. analysis. For Madrid, a threshold = 5 is adopted as the primary model specification.
+
+## 2.4 Modeling: Additional Predictors
+
+As an extension to the original model recreation, Madrid specific indicators are added. The added covariates are: the share of foreign-born inhabitants in a given census tract, along with the Madrid specific urban vulnerability sub-domains.
+
+### Adding Foreign-Born Share
+
+```{r foreign-born-share-model}
+covars_new <- c("commercial_ratio", "densidad_pob", "accessibility",
+              "contact_opportunity", "ivu_agregado", "pct_viviendas_tur",
+               "pct_nacido_fuera")
+  
+dat_try <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         if_all(all_of(covars_new), ~ !is.na(.x)))
+
+nrow(dat_try)
+round(min(dat_try$cfmix_fixed), 3)
+round(max(dat_try$cfmix_fixed), 3)
+
+#standardize
+dat_try <- dat_try |>
+  mutate(across(all_of(covars_new), ~ as.numeric(scale(.x))))
+
+#model 
+m_extranjero <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + ivu_agregado + pct_viviendas_tur + pct_nacido_fuera,
+  family = quasibinomial(link = "logit"),
+  data   = dat_try
+)
+
+m_extranjero_robust <- coeftest(m_extranjero, vcov. = sandwich::vcovHC(m_extranjero, type = "HC0"))
+
+print(m_extranjero_robust)
+#deviance expl
+round(1 - m_extranjero$deviance / m_extranjero$null.deviance, 3)
+```
+
+The percentage of foreign inhabitants as a share of a census tracts is a positive predictor, but not significant.
+
+Importantly, the VIF is checked for collinearity with the previously defined function.
+
+```{r foregin-born-vif}
+check_vif(m_extranjero, label = "Foreign-Born Share extension")
+```
+
+### Adding IVU subcategories
+
+The aggregate urban vulnerability index for Madrid consists of 5 distinct sub-categories: well-being, environment, economy, health, and education. As a Madrid specific data asset, the sub domains are used in the model as a replacement for the aggregate index to observe each domains association with diversity.
+
+First, all the sub domains are used in a model and checked for multicollinearity before interpretation.
+
+```{r ivu-subdomain-model}
+covars_new_2 <- c("commercial_ratio", "densidad_pob", "accessibility",
+                  "contact_opportunity", "pct_viviendas_tur",
+                  "ivu_bienestar", "ivu_medio_ambiente", "ivu_economia", "ivu_salud", "ivu_educacion")
+
+dat_try_2 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         if_all(all_of(covars_new_2), ~ !is.na(.x)))
+
+#standardize
+dat_try_2 <- dat_try_2 |>
+  mutate(across(all_of(covars_new_2), ~ as.numeric(scale(.x))))
+
+#model 
+m_subdomains_old <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + pct_viviendas_tur + ivu_bienestar + ivu_medio_ambiente + ivu_economia + ivu_salud + ivu_educacion,
+  family = quasibinomial(link = "logit"),
+  data   = dat_try_2
+)
+```
+
+```{r ivu-subs-vif}
+check_vif(m_subdomains_old, label = "Full IVU subdomain decomposition")
+```
+
+Due to severe multicollinearity with the economic sub domain (`ivu_economica`) above the appropriate threshold, the sub domain of education (`ivu_education`) is dropped and the model is re-specified with four domains: well-being, environment, economy, and health.
+
+```{r ivu-subdomain-final-model}
+covars_new_2 <- c("commercial_ratio", "densidad_pob", "accessibility",
+                "contact_opportunity", "pct_viviendas_tur",
+                "ivu_bienestar", "ivu_medio_ambiente", "ivu_economia", "ivu_salud")
+
+dat_try_2 <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         if_all(all_of(covars_new_2), ~ !is.na(.x)))
+
+nrow(dat_try_2)
+round(min(dat_try_2$cfmix_fixed), 3)
+round(max(dat_try_2$cfmix_fixed), 3)
+
+#standardize
+dat_try_2 <- dat_try_2 |>
+  mutate(across(all_of(covars_new_2), ~ as.numeric(scale(.x))))
+
+#model 
+m_subdomains <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + pct_viviendas_tur + ivu_bienestar + ivu_medio_ambiente + ivu_economia + ivu_salud,
+  family = quasibinomial(link = "logit"),
+  data   = dat_try_2
+)
+
+m_subdomains_robust <- coeftest(m_subdomains, vcov. = sandwich::vcovHC(m_subdomains, type = "HC0"))
+
+print(m_subdomains_robust)
+#deviance expl
+round(1 - m_subdomains$deviance / m_subdomains$null.deviance, 3)
+```
+
+The strongest subcategory is the environmental vulnerability, with high significance. Economy and health are both significant in the negative directions. This model has an increased variance explained. The significance of tourism also increases in this model.
+
+The VIF score is examined again as a robustness check.
+
+```{r subdomains-final-check}
+check_vif(m_subdomains, label = "Revised IVU subdomain decomposition")
+```
+
+### Both Foreign-Born and IVU Subcategories
+
+Both the previous extensions are put into a final extended model.
+
+```{r final-extended-model}
+covars_both <- c("commercial_ratio", "densidad_pob", "accessibility",
+                  "contact_opportunity", "pct_viviendas_tur",
+                  "ivu_bienestar", "ivu_medio_ambiente", "ivu_economia", "ivu_salud", "pct_nacido_fuera")
+
+dat_both <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         if_all(all_of(covars_both), ~ !is.na(.x)))
+
+nrow(dat_both)
+round(min(dat_both$cfmix_fixed), 3)
+round(max(dat_both$cfmix_fixed), 3)
+
+#standardize
+dat_both <- dat_both |>
+  mutate(across(all_of(covars_both), ~ as.numeric(scale(.x))))
+
+#model 
+m_both <- glm(
+  cfmix_fixed ~ commercial_ratio + densidad_pob + accessibility +
+    contact_opportunity + pct_viviendas_tur + ivu_bienestar + ivu_medio_ambiente + ivu_economia + ivu_salud + pct_nacido_fuera,
+  family = quasibinomial(link = "logit"),
+  data   = dat_both
+)
+
+m_both_robust <- coeftest(m_both, vcov. = sandwich::vcovHC(m_both, type = "HC0"))
+
+print(m_both_robust)
+#deviance expl
+round(1 - m_both$deviance / m_both$null.deviance, 3)
+```
+
+The final joint model raises the variance explained most. Environmental vulnerability is again strongly and positively associated with commercial diversity. Similarly, health and economic vulnerability remain negatively associated). This decomposition also clarifies the role of immigration. Foreign-born share is null when aggregate vulnerability is used, but it is significant in this decomposed model. This is because the aggregate conflates environmental vulnerability, which is positively associated with diversity and spatially coincident with immigrant settlement in Madrid's dense central and southern districts, with the health and economic dimensions that suppress it.
+
+VIF is checked for multicollinearity.
+
+```{r final-model-vif}
+check_vif(m_both, label = "Combined: Foreign-Born Share + IVU subdomains")
+```
+
+# 3. Clustering Analysis and Comparison
+
+## K-Means Cluster Identification
+
+Before performing cluster analysis, the log transformation is applied to the tourism variable to combat right skew.
+
+```{r log-trans-tourism}
+features <- features |>
+  mutate(pct_viviendas_tur_log = log1p(pct_viviendas_tur))
+
+cat("Tourism: original vs log-transformed")
+features |>
+  filter(!is.na(pct_viviendas_tur)) |>
+  summarise(
+    mean_raw  = round(mean(pct_viviendas_tur), 2),
+    sd_raw    = round(sd(pct_viviendas_tur), 2),
+    skew_raw  = round(moments::skewness(pct_viviendas_tur), 2),
+    mean_log  = round(mean(pct_viviendas_tur_log), 2),
+    sd_log    = round(sd(pct_viviendas_tur_log), 2),
+    skew_log  = round(moments::skewness(pct_viviendas_tur_log), 2)
+  ) |> print()
+
+```
+
+Next, the same clustering variables used in the Barcelona analysis are defined: CFMIX, aggregate vulnerability, and tourism (log transformed in Madrid).
+
+```{r cluster-vars}
+cluster_vars <- c(
+  "cfmix_fixed",
+  "ivu_agregado",
+  "pct_viviendas_tur_log"   
+)
+```
+
+The activity weights are defined for cluster characterization, and some additional descriptive variables are also identified to give more context to interpretation. These additional variables include the foreign-born percentage, aging population, mean net household income, and population density.
+
+```{r activity-desc-vars}
+activity_weight_vars <- c(
+  "pct_health", "pct_education", "pct_food_retail", "pct_restaurants_bars",
+  "pct_personal_services", "pct_personal_equipment", "pct_household_equipment",
+  "pct_repairing", "pct_cleaning_services", "pct_cultural", "pct_sports",
+  "pct_leisure", "pct_convenience_goods", "pct_real_estate", "pct_finance",
+  "pct_motor_vehicle", "pct_others"
+)
+
+
+# descriptive variables for naming clusters
+descriptive_vars <- c(
+  "pct_nacido_fuera", "pct_envej", "renta_hogar", "densidad_pob"
+)
+```
+
+We apply our data filter.
+
+```{r filter-data-clustering}
+dat <- features |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5) |>
+  drop_na(all_of(cluster_vars)) 
+
+nrow(dat)
+```
+
+Next, the variables used for clustering are standardized.
+
+```{r clustering-data-standard}
+dat_scaled <- dat |>
+  mutate(across(all_of(cluster_vars), ~ as.numeric(scale(.x))))
+
+cluster_matrix <- dat_scaled |>
+  st_drop_geometry() |>
+  select(all_of(cluster_vars)) |>
+  as.matrix()
+```
+
+The silhouette and elbow plot are created to examine the optimal selected k value.
+
+```{r silhouette-elbow-plot}
+k_range <- 2:8
+
+sil_scores <- map_dbl(k_range, function(k) {
+  km <- kmeans(cluster_matrix, centers = k, nstart = 25, iter.max = 50)
+  ss <- silhouette(km$cluster, dist(cluster_matrix))
+  mean(ss[, 3])
+})
+
+wss_scores <- map_dbl(k_range, function(k) {
+  km <- kmeans(cluster_matrix, centers = k, nstart = 25, iter.max = 50)
+  km$tot.withinss
+})
+
+diagnostic_tbl <- tibble(
+  k = k_range,
+  silhouette = round(sil_scores, 3),
+  wss        = round(wss_scores, 1)
+)
+
+cat("Silhouette and WSS by k")
+print(diagnostic_tbl)
+
+best_k_silhouette <- k_range[which.max(sil_scores)]
+cat("\nBest k by silhouette:", best_k_silhouette,
+    "(score =", round(max(sil_scores), 3), ")\n")
+
+# Plot
+p_diag <- diagnostic_tbl |>
+  pivot_longer(c(silhouette, wss), names_to = "metric", values_to = "value") |>
+  ggplot(aes(x = k, y = value)) +
+  geom_line() + geom_point(size = 2) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_x_continuous(breaks = k_range) +
+  labs(title = "Silhouette and elbow diagnostics with log-transformed tourism",
+       x = "k (number of clusters)", y = NULL) +
+  theme_minimal(base_size = 11)
+
+ggsave(here("outputs", "cluster_diagnostics_logged_tourism.png"),
+       plot = p_diag, width = 10, height = 4, dpi = 300, bg = "white")
+print(p_diag)
+```
+
+```{r best-k}
+best_k <- 4
+
+set.seed(42)
+km_final <- kmeans(cluster_matrix, centers = best_k, nstart = 50, iter.max = 100)
+dat <- dat |> mutate(cluster = factor(km_final$cluster))
+
+cat("Cluster sizes:\n")
+print(table(dat$cluster))
+
+cat("\nProportion of tracts per cluster:\n")
+print(round(prop.table(table(dat$cluster)), 3))
+```
+
+#### Defending the k = 4 Decision
+
+To determine the appropriate number of clusters required balancing both statistical and substantive elements. The silhouette analysis identified k =2 when conducted with the original and non-transformed tourism variable. This variable dominated, leading to two clusters: the central tourist core and the rest of the city. This binary was driven by the extreme skew of the original variable, which had disproportionate influence on k-means centroid distances.
+
+To address this, the tourist accommodation variable was log-transformed prior to clustering in order to compress the outliers and allow other variables to operate with more equal influence. After this transformation, the silhouette diagnostic clearly identified k = 4 as the statistically optimal solution.
+
+Gómez-Varo et al.'s silhouette analysis also pointed to k =4, but k = 5 was used to separate the central tourist hub from other privileged hospitality areas. As a robustness check, k = 5 was also forced in an attempt to match Gómez-Varo et al.'s number of clusters for direct comparison. The inclusion of this additional cluster split the "well-balanced and privileged" Madrid cluster into two sub groups: an established northern arc, and an inner-ring privileged area. However, the new cluster form did not directly map to Barcelona's 5th uncovered cluster, as it failed to capture Barcelona's fifth cluster's characteristics of high diversity, low vulnerability, and hospitality dominance. The Madrid's fifth cluster exhibited a hospitality activity share that mirrored citywide averages.
+
+Therefore, k = 4 is retained.
+
+Here is an examination of the cluster profiles based on the clustering variables.
+
+```{r cluster-profiles}
+cluster_profile <- dat |>
+  st_drop_geometry() |>
+  group_by(cluster) |>
+  summarise(
+    n = n(),
+    across(all_of(cluster_vars),
+           \(x) round(mean(x, na.rm = TRUE), 3))
+  ) |>
+  bind_rows(
+    dat |> st_drop_geometry() |>
+      summarise(
+        cluster = "Overall",
+        n = n(),
+        across(all_of(cluster_vars),
+               \(x) round(mean(x, na.rm = TRUE), 3))
+      )
+  )
+
+kable(cluster_profile, caption = paste("Final cluster profile (k =", best_k, ")"))
+```
+
+Here is the activity weights, comparable to Gómez-Varo et al.'s Table 4...
+
+```{r activity-shares-clusters}
+activity_table <- bind_rows(
+  dat |> st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2))),
+  dat |> st_drop_geometry() |>
+    summarise(cluster = "Overall",
+              across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+)
+
+kable(activity_table, caption = "Mean activity-weight share (%) per cluster")
+```
+
+Here, a heat-map function is built and then plotted that shows activity deviations in each cluster from the citywide mean.
+
+```{r heatmap-clustering}
+#function 
+build_heatmap_data <- function(data) {
+  cluster_means <- data |>
+    st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+  
+  cluster_means |>
+    pivot_longer(-cluster, names_to = "activity", values_to = "share") |>
+    group_by(activity) |>
+    mutate(overall_mean = mean(share),
+           relative     = share - overall_mean) |>
+    ungroup() |>
+    mutate(activity = str_remove(activity, "^pct_"))
+}
+
+p_final_heat <- build_heatmap_data(dat) |>
+  ggplot(aes(x = cluster, y = activity, fill = relative)) +
+  geom_tile() +
+  geom_text(aes(label = round(share, 1)), color = "white", size = 3.5) +
+  scale_fill_gradient2(low = "#2166AC", mid = "grey70", high = "#B2182B",
+                       midpoint = 0, name = "Δ from\noverall (pp)") +
+  labs(title = paste("Commercial activity composition by cluster (k =", best_k, ")"),
+       subtitle = "Cell values = mean share (%); color = deviation from citywide mean",
+       x = "Cluster", y = "Activity category") +
+  theme_minimal(base_size = 11)
+
+ggsave(here("outputs", "final_cluster_activity_heatmap.png"),
+       plot = p_final_heat, width = 10, height = 10, dpi = 300, bg = "white")
+print(p_final_heat)
+```
+
+Here, the descriptive variables of the clusters are examined.
+
+```{r desc-vars-clusters}
+descriptive_table <- bind_rows(
+  dat |> st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(descriptive_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2))),
+  dat |> st_drop_geometry() |>
+    summarise(cluster = "Overall",
+              across(all_of(descriptive_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+)
+
+kable(descriptive_table, caption = "Madrid-specific descriptive variables by cluster")
+```
+
+Spatial Map of Clusters
+
+```{r clusters-maps}
+sec_with_cluster <- secciones |>
+  inner_join(
+    dat |> st_drop_geometry() |> select(cod_seccio, cluster),
+    by = c("cod_seccio" = "cod_seccio")
+  )
+
+cluster_cols <- c(
+  "#264653",  
+  "#2A9D8F",  
+  "#E9C46A", 
+  "#F4A261",  
+  "#E76F51"  
+)
+
+p_cluster_map <- ggplot(sec_with_cluster) +
+  geom_sf(aes(fill = factor(cluster)), color = NA) +
+  scale_fill_manual(
+    values = cluster_cols,
+    name = "Cluster",
+    na.value = "grey90"
+  ) +
+  labs(
+    title = "Commercial typologies of Madrid",
+    subtitle = paste(best_k, "clusters"),
+    caption = "Source: Olivia Blantz, UC3M CSS"
+  ) +
+  theme_void(base_size = 12)
+
+print(p_cluster_map)
+```
+
+Outputs are saved.
+
+```{r save-cluster-outputs}
+dat |>
+  st_drop_geometry() |>
+  select(cod_seccio, cluster) |>
+  write_csv(here("outputs", "final_cluster_assignments.csv"))
+
+st_write(sec_with_cluster, here("outputs", "final_cluster_map.gpkg"),
+         delete_dsn = TRUE, quiet = TRUE)
+
+write_csv(cluster_profile,    here("outputs", "final_cluster_profile.csv"))
+write_csv(activity_table,     here("outputs", "final_cluster_activity_weights.csv"))
+write_csv(descriptive_table,  here("outputs", "final_cluster_descriptive_vars.csv"))
+```
+
+Here, the names of the districts and neighborhoods in each Madrid cluster are examined.
+
+Cluster 1
+
+```{r cluster1}
+cl1 <- dat |>              
+  st_drop_geometry() |>
+  filter(cluster == 1)
+
+# top districts cluster 1 1
+cl1 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods
+cl1 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 2
+
+```{r cluster2}
+cl2 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 2)
+
+# top districts cluster 2
+cl2 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 2
+cl2 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 3
+
+```{r cluster3}
+cl3 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 3)
+
+# top districts cluster 3
+cl3 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 3
+cl3 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 4
+
+```{r cluster4}
+cl4 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 4)
+
+# top districts cluster 4
+cl4 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 4
+cl4 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+## Gómez-Varo et al. Clusters
+
+Gómez-Varo et al.'s 5 clusters (represented in Table 3 from her paper and discussion) are the following...
+
+- Cluster 1: Peripheral high-density vulnerable everyday neighborhoods
+
+- Cluster 2: Diverse socially-privileged historic hospitality cluster
+
+- Cluster 3: Infrastructure and facilities-focused in limiting areas
+
+- Cluster 4: Well-balanced and socially-privileged decentralized urban cores
+
+- Cluster 5: historic tourism hub
+
+## Madrid Cluster: Comparison
+
+The four clusters shows a geographically interpretable spread. Each cluster as a distinct activity profile, socioeconomic context, and a clear spatial concentration that is shown via mapping.
+
+### **Cluster 1: Peripheral Institutional Zones (n = 443, 19.5%)**
+
+Cluster 1 is defined by the lowest CFMIX score (0.487). Its tracts show the lowest tourism (log 0.28) and moderate vulnerability (4.70). The defining activity profile is its concentration of institutional services: health at 10.4% and education at 11.7% (the highest of any cluster, against citywide means of 8.3% and 7.9%), alongside the highest food retail (23.6%) and sports facilities (4.5%). It is underrepresented in the discretionary retail: personal equipment is just 2.1% and household equipment 3.5%. These are both the lowest of any cluster. Restaurants sit near the mean at 19.0%. Socioeconomically, it has the lowest population density (305/km²), a moderate foreign-born share (26.9%), and moderate mean net household income (€47.7k). Geographically these tracts scatter along the peripheral and institutional fringes, likely near campuses, large hospitals, and sparse-commerce residential pockets. This points to low diversity as a structural byproduct of single-use planning. These are mono-functional zones dominated by essential institutional services, where the absence of discretionary retail suppresses the diversity index.
+
+### **Cluster 2: Diverse and Vulnerable Southern Madrid (n = 734, 32.3%)**
+
+Cluster 2 carries the second-highest CFMIX (0.723), essentially equal to the privileged arc (Cluster 4), but combined with high vulnerability (5.61) and the lowest household income (€40.7k). Its activity profile is broadly balanced, and the activity shares follow the citywide means closely: food retail 18.6%, restaurants 16.7%, personal services 11.9%, household equipment 8.1% (the highest of any cluster), and motor vehicle services 4.9%. Socioeconomically it has a high foreign-born share (33.0%), a relatively young population (aging share 20.7%), and above-average density (361/km²). These tracts concentrate in southern Madrid, in areas such as Vallecas, Usera, Villaverde, and Carabanchel. They are working-class and commercially diverse. This cluster shows how substantial diversity emerges alongside high social vulnerability and a large immigrant population. Its near-identical CFMIX to the privileged arc, yet with such a fundamentally different vulnerability and demographic context, is central to the decoupling argument below.
+
+### **Cluster 3: Central Tourist Core (n = 138, 6.1%)**
+
+Cluster 3 closely matches Gómez-Varo et al.'s "touristic historic centre hub." It has a CFMIX of 0.673, the highest vulnerability (5.73), and by far the highest tourism (log 1.99, roughly four times the next cluster). Its activity profile is obviously tourist-oriented: restaurants and bars at 31.0%, against a citywide mean of 18.4%. This is accompanied by the highest personal equipment (11.4%), cultural facilities (2.8%), and leisure retail (2.5%). It is correspondingly lacking in everyday services, with the lowest health (4.2%), education (4.5%), personal services (7.2%), and convenience goods (4.2%) of any cluster. It has the highest foreign-born share (39.7%), the youngest population (aging share 16.4%), and the highest density (383/km²). It concentrates in the centre, in the areas of Sol, Lavapiés, Embajadores, and La Latina. These are where commerce has been transformed to favor tourist-oriented businesses, with a visible loss of everyday services.
+
+### **Cluster 4: The Privileged Balanced Arc (n = 958, 42.1%)**
+
+Cluster 4 is the largest cluster and carries the highest CFMIX (0.736). It is the well-balanced, affluent "outer" Madrid: the lowest vulnerability (4.15), highest income (€55.4k), oldest population (aging share 23.0%), and lowest foreign-born share (25.2%). Its activity profile mirrors the citywide means across every category: health 8.6%, restaurants 17.5%, food retail 17.6%, personal services 11.4%, household equipment 7.8%, finance 2.7%.There is no single dominating activity category, and this is what produces its high diversity score. These tracts concentrate in the northern and western areas such as Chamartín, Fuencarral-El Pardo, and Hortaleza. In this cluster, local commerce has reproduced the citywide activity composition while reaching th highest diversity score. This is due to the retainment of resident-oriented businesses and facilities.
+
+#### The Biggest Gómez-Varo et al. Divergence...
+
+While each of the four Madrid clusters maps recognizably onto a Gómez-Varo et al. type, Madrid lacks what they described as the diverse, socially privileged hospitality cluster. In Barcelona, Eixample-type neighborhoods were identified to combine privileged demographics, hospitality concentration, and high commercial diversity. No Madrid cluster reproduces this combination, even when forcing k = 5.
+
+In Madrid, privilege, hospitality, and diversity do not coincide. Privileged demographics (Cluster 4) pair with balanced commerce and not hospitality dominance. Hospitality dominance instead coincides with the highest vulnerability and the highest foreign-born share in Cluster 3. In Madrid, substantial diversity is achieved across opposite socioeconomic contexts, as both Clusters 2 and 4 have nearly identical CFMIX scores (0.723 and 0.736), despite opposite vulnerability (5.61 vs. 4.15) and income (€40.7k vs. €55.4k). They also share nearly interchangeable activity profiles. The structural conditions for diversity therefore operate in both privileged and vulnerable neighborhoods.
+
+This reflects spatial dynamics specific to Madrid. Tourism concentrates in the historic centre, while tourism's impact on activity share transformation has had a wider spread in Barcelona, as the geographical concentration of the conurbation has perhaps led to tourist accommodation spread. Meanwhile, Madrid's privileged commerce has not followed the Eixample example of dense hospitality concentration in privileged tracts. Privileged neighborhoods are more balanced, having retained resident-oriented businesses. This is consistent with the gentrification literature on Madrid's centre (Sequera 2014; Hidalgo, Riccaboni & Velázquez 2023).
+
+### Cluster Comparison Table
+
+Note: Vulnerability Scores cannot be directly compared as they are separate indexes.
+
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Barcelona Cluster (Gómez-Varo et al., 2024)                                  | Madrid Cluster                                                    | Similarities                                                                                                                                 | Differences                                                                                                                                                                                                                                                    |
++==============================================================================+===================================================================+==============================================================================================================================================+================================================================================================================================================================================================================================================================+
+| **Cluster 3: Infrastructure/Facilities-focused**                             | **Cluster 1: Peripheral Institutional**                           | Both are the lowest-diversity cluster in their city, with above-mean health and education facilities and low tourism.                        | Madrid's is larger (19.5% vs 12%) with a higher diversity score (0.487 vs 0.36). Madrid leads in food retail (23.61%) and Barcelona's leads in cultural facilities (7.02% vs Madrid 1.22%)                                                                     |
+|                                                                              |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
+| (n=207, 12%): diversity 0.36, vulnerability 5.96, tourism 0.81.              | (n=443, 19.5%): CFMIX 0.487, vulnerability 4.70, tourism 0.279.   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| **Cluster 1: Peripheral High-Density Vulnerable Everyday Neighbourhoods**    | **Cluster 2: Diverse and Vulnerable Southern Madrid**             | Both combine high diversity with high vulnerability and low tourism.                                                                         | Barcelona's is the largest cluster (40%) while Madrid's is second-largest (32.3%). Barcelona's vulnerability is higher (8.28 vs 5.61)                                                                                                                          |
+|                                                                              |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
+| (n=674, 40%): diversity 0.75, vulnerability 8.28, tourism 0.56.              | (n=734, 32.3%): CFMIX 0.723, vulnerability 5.61, tourism 0.411.   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| **Cluster 5: Historic Tourism Hub**                                          | **Cluster 3: Central Tourist Core**                               | Both are the smallest cluster in their city, and both are dominated by restaurants/bars far above the city mean.                             | Madrid's cluster is twice the relative size (6.1% vs 3%). Restaurant dominance is higher in Barcelona (37.63% vs 31.02%).                                                                                                                                      |
+|                                                                              |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
+| (n=45, 3%): diversity 0.60, vulnerability 5.49, tourism 13.00.               | (n=138, 6.1%): CFMIX 0.673, vulnerability 5.73, tourism log 1.99. |                                                                                                                                              |                                                                                                                                                                                                                                                                |
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| **Cluster 4: Well-Balanced and Socially Privileged Cecentralized Cores**     | **Cluster 4: Privileged Balanced Arc**                            | Both are the highest-diversity, lowest-vulnerability cluster in their city; both have a balanced activity profile close to the citywide mean | Madrid's is the largest cluster (42.1%) while Barcelona's is second-largest (36%)                                                                                                                                                                              |
+|                                                                              |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
+| (n=597, 36%): diversity 0.78, vulnerability 3.07, tourism 1.25.              | (n=958, 42.1%): CFMIX 0.736, vulnerability 4.15, tourism 0.532.   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| **Cluster 2 — Diverse and Socially Privileged Historic Hospitality Cluster** | **No Madrid equivalent**                                          | —                                                                                                                                            | This Barcelona cluster uniquely combines high diversity, low vulnerability (3.62), and restaurant/bar dominance (29.07%). In Madrid no cluster combines low vulnerability with hospitality dominance. Forcing k=5 in Madrid does not recover this combination. |
+|                                                                              |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
+| (n=143, 9%): diversity 0.75, low vulnerability 3.62, tourism 5.89.           |                                                                   |                                                                                                                                              |                                                                                                                                                                                                                                                                |
++------------------------------------------------------------------------------+-------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+#### Robustness Check: Forcing K = 5
+
+The following code supports previously claims about the data when forcing 5 clusters.
+
+```{r force-k-5}
+k_5 <- 5
+
+set.seed(42)
+km_final <- kmeans(cluster_matrix, centers = k_5, nstart = 50, iter.max = 100)
+dat <- dat |> mutate(cluster = factor(km_final$cluster))
+
+cat("Cluster sizes:\n")
+print(table(dat$cluster))
+
+cat("\nProportion of tracts per cluster:\n")
+print(round(prop.table(table(dat$cluster)), 3))
+```
+
+```{r cluster-profile-k-5}
+cluster_profile <- dat |>
+  st_drop_geometry() |>
+  group_by(cluster) |>
+  summarise(
+    n = n(),
+    across(all_of(cluster_vars),
+           \(x) round(mean(x, na.rm = TRUE), 3))
+  ) |>
+  bind_rows(
+    dat |> st_drop_geometry() |>
+      summarise(
+        cluster = "Overall",
+        n = n(),
+        across(all_of(cluster_vars),
+               \(x) round(mean(x, na.rm = TRUE), 3))
+      )
+  )
+
+kable(cluster_profile, caption = paste("Final cluster profile (k =", k_5, ")"))
+```
+
+```{r activity-table-k-5}
+activity_table <- bind_rows(
+  dat |> st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2))),
+  dat |> st_drop_geometry() |>
+    summarise(cluster = "Overall",
+              across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+)
+
+kable(activity_table, caption = "Mean activity-weight share (%) per cluster")
+```
+
+```{r heatmap-k-5}
+#function 
+build_heatmap_data <- function(data) {
+  cluster_means <- data |>
+    st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(activity_weight_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+  
+  cluster_means |>
+    pivot_longer(-cluster, names_to = "activity", values_to = "share") |>
+    group_by(activity) |>
+    mutate(overall_mean = mean(share),
+           relative     = share - overall_mean) |>
+    ungroup() |>
+    mutate(activity = str_remove(activity, "^pct_"))
+}
+
+p_final_heat <- build_heatmap_data(dat) |>
+  ggplot(aes(x = cluster, y = activity, fill = relative)) +
+  geom_tile() +
+  geom_text(aes(label = round(share, 1)), color = "white", size = 3.5) +
+  scale_fill_gradient2(low = "#2166AC", mid = "grey70", high = "#B2182B",
+                       midpoint = 0, name = "Δ from\noverall (pp)") +
+  labs(title = paste("Commercial activity composition by cluster (k =", k_5, ")"),
+       subtitle = "Cell values = mean share (%); color = deviation from citywide mean",
+       x = "Cluster", y = "Activity category") +
+  theme_minimal(base_size = 11)
+
+ggsave(here("outputs", "final_cluster_activity_heatmap.png"),
+       plot = p_final_heat, width = 10, height = 10, dpi = 300, bg = "white")
+print(p_final_heat)
+```
+
+Here, the descriptive variables of the clusters are examined.
+
+```{r desc-vars-k-5}
+descriptive_table <- bind_rows(
+  dat |> st_drop_geometry() |>
+    group_by(cluster) |>
+    summarise(across(all_of(descriptive_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2))),
+  dat |> st_drop_geometry() |>
+    summarise(cluster = "Overall",
+              across(all_of(descriptive_vars),
+                     \(x) round(mean(x, na.rm = TRUE), 2)))
+)
+
+kable(descriptive_table, caption = "Madrid-specific descriptive variables by cluster")
+```
+
+Cluster 1
+
+```{r k-5-cl1}
+cl5_1 <- dat |>              
+  st_drop_geometry() |>
+  filter(cluster == 1)
+
+# top districts cluster 1 1
+cl5_1 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods
+cl5_1 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 2
+
+```{r k-5-cl2}
+cl5_2 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 2)
+
+# top districts cluster 2
+cl5_2 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 2
+cl5_2 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 3
+
+```{r k-5-cl3}
+cl5_3 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 3)
+
+# top districts cluster 3
+cl5_3 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 3
+cl5_3 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 4
+
+```{r k-5-cl4}
+cl5_4 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 4)
+
+# top districts cluster 4
+cl5_4 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 4
+cl5_4 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+Cluster 5
+
+```{r k-5-cl5}
+cl5_5 <- dat |>            
+  st_drop_geometry() |>
+  filter(cluster == 5)
+
+# top districts cluster 4
+cl5_5 |> count(nom_distrito, sort = TRUE) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |> print(n = 21)
+
+# most common neighborhoods 4
+cl5_5 |> count(nom_distrito, nom_barrio, sort = TRUE) |> head(15)
+```
+
+# 4. Extension: Spatial Regression
+
+NOTE: [Source](https://crd230.github.io/lab8.html) (Lab from CRD 230) from Noli Brazil - Associate Professor at the University of California, Davis.
+
+### Introduction to Spatial Regression
+
+As an extension to Gómez-Varo et al.'s Framework, spatial modeling is employed to address spatial dependence. Census tracts next to each other share commercial dynamics, and a non-spatial regression treats each as independent, which overstates significance. Here, multiple spatial regression techniques are applied to the data: SAR (spatial lag), SEM (spatial error), and SDM (spatial durbin).
+
+SAR models diversity in a tract as dependent on the average diversity of its neighbors, alongside it's own covariates. It models the assumption that CFMIX in one tract is dependent on the CFMIX of it's neighbors.
+
+[***SAR**: y=ρWy+Xβ+ϵy = \\rho W y + X\\beta + \\epsilon y=ρWy+Xβ+ϵ*]{.underline}
+
+SEM treats unobserved factors as being spatially correlated, and models the residuals rather than the outcome itself. It assumes that unobserved factors cluster spatially. The goal is to capture the effect of an unmeasured but spatially correlated variable, such as historical zoning or street configuration, on CFMIX.
+
+[***SEM**: y=Xβ+u, where u=λWu+ϵu = \\lambda W u + \\epsilon u=λWu+ϵ*]{.underline}
+
+SDM treats both y and x as having spatial spillovers. The assumptions are that a tracts CFMIX depends on the CFMIX of it's neighbors, but also on the predictor values of it's neighbors. It confirms whether spillover is in the outcome, predictors, or both.
+
+[***SDM**: y=ρWy+Xβ+WXθ+ϵ*]{.underline}
+
+### Lagrange Multiplier Test
+
+The most appropriate method is selected with Lagrange Multiplier (LM) tests on the OLS residuals. This answers whether there is a leftover spatial pattern, and whether this looks more like a spatial lag (related CFMIX) or error (related unmeasured variables). Depending on the leftover spatial patterns, the test indicates to use a SAR, a SEM, or an SDM.
+
+Because spatial regression models assume linear (Gaussian) errors, a logit transform of the target variable of CFMIX is essential, as it is bounded between 0-1. Due to the one census tract with CFMIX = 0, this would become -9.2 on the logit scale making it a high leverage outlier. It is dropped for the purpose of spatial analysis.
+
+```{r spatial-data-prep}
+covars <- c("commercial_ratio", "densidad_pob", "accessibility",
+            "contact_opportunity", "ivu_agregado", "pct_viviendas_tur")
+
+n_full <- dat_sf |>
+  filter(!is.na(cfmix_fixed), total_points >= 5,
+         if_all(all_of(covars), ~ !is.na(.x))) |>
+  nrow()
+
+# drop cfmix = 0
+dat <- dat_sf |>
+  filter(!is.na(cfmix_fixed),
+         total_points >= 5,
+         cfmix_fixed > 0,
+         if_all(all_of(covars), ~ !is.na(.x)))
+
+# standardize predictors
+dat_std <- dat |>
+  mutate(across(all_of(covars), ~ as.numeric(scale(.x))))
+
+# logit-transform outcome
+stopifnot(all(dat_std$cfmix_fixed > 0 & dat_std$cfmix_fixed < 1))
+dat_sr <- dat_std |>
+  mutate(cfmix_logit = qlogis(cfmix_fixed))
+```
+
+A spatial weights matrix is built. Two tracts are classified as neighbors if their boundaries touch at any point. Row standardized weights mean that each tract's "neighborhood average" is a simple mean of it's neighbors.
+
+```{r queen-cont}
+nb_queen <- poly2nb(dat_sr, queen = TRUE)
+
+# k-nearest neighbors fallback if 0 neighbors
+if (any(card(nb_queen) == 0)) {
+  cat("Warning: some tracts have no queen neighbors; using KNN (k=6).\n")
+  coords  <- st_centroid(st_geometry(dat_sr))
+  nb_queen <- knn2nb(knearneigh(coords, k = 6))
+}
+lw <- nb2listw(nb_queen, style = "W", zero.policy = TRUE)
+```
+
+A baseline OLS and Moran's I is tested on residuals to justify spatial modeling.
+
+```{r sar-sem-sdm}
+ols_form <- cfmix_logit ~ commercial_ratio + densidad_pob + accessibility +
+  contact_opportunity + ivu_agregado + pct_viviendas_tur
+
+m_ols <- lm(ols_form, data = dat_sr)
+
+print(lm.morantest(m_ols, lw, zero.policy = TRUE))
+
+print(lm.RStests(m_ols, lw, test = "all", zero.policy = TRUE))
+
+# SAR, SEM, and SDM 
+m_sar <- lagsarlm(ols_form, data = dat_sr, listw = lw, zero.policy = TRUE)
+m_sem <- errorsarlm(ols_form, data = dat_sr, listw = lw, zero.policy = TRUE)
+m_sdm <- lagsarlm(ols_form, data = dat_sr, listw = lw,
+                  type = "mixed", zero.policy = TRUE)
+
+print(summary(m_sar))
+print(summary(m_sem))
+print(summary(m_sdm))
+
+# AIC 
+print(data.frame(
+  model = c("OLS", "SAR", "SEM", "SDM"),
+  AIC   = c(AIC(m_ols), AIC(m_sar), AIC(m_sem), AIC(m_sdm))
+))
+
+# direct, indirect, total effects with simulated significance
+sdm_impacts <- impacts(m_sdm, listw = lw, R = 1000)
+summary(sdm_impacts, zstats = TRUE, short = TRUE)
+```
+
+The residual diagnostics show a strong spatial structure, with a Moran's I on the OLS residuals of 0.156 (z = 12.88, p \< 0.001). This indicates pronounced spatial clustering. The Lagrange-multiplier tests reject both the spatial-lag and spatial-error null hypotheses. Comparing the fit across different specifications, AIC ranking shows a steady drop from OLS, to the spatial error model, the spatial lag model, and finally the Spatial Durbin Model.
+
+The SDM decomposition is most revealing for density. Effects are reported from the model's direct, indirect, and total impacts. A tract's own density is negatively associated with retail diversity (−0.07, p \< 0.001), but the neighborhood (indirect) effect is strongly positive (+0.28, p \< 0.001). This gives spatial context to Jacob's concentration condition, which states that the relevant scale of concentration is the neighborhoodt. A tract does not become commercially diverse by being dense itself but by being embedded in a densely populated neighborhood. Vulnerability shows a comparable but weaker spillover (indirect effect of -0.14, p \< 0.05).
+
+The SDM still exhibits significant residual autocorrelation (LM test value 23.03, p \< 0.001). This indicates that spatial dependence persists in the errors even after accounting for spillovers. This motivated the simple and multiscale geographically weighted regression.
+
+### Geographically Weighted Regression
+
+Geographically weighted regression (GWR) replaces the single global regression and replaces it with multiple local regressions, one centered around each census tract in the data. Each local regression will use the number of nearby tracts determined by a bandwidth calculation.
+
+First, the data is converted to sp object to allow for spatial modeling
+
+```{r data-gwr}
+dat_gwr <- as(dat_sr, "Spatial")
+
+gwr_form <- cfmix_logit ~ commercial_ratio + densidad_pob + accessibility +
+  contact_opportunity + ivu_agregado + pct_viviendas_tur
+```
+
+Now, a check is run to calculate optimal bandwidth speed. An AIC cross validation picks the best one automatically, in this case being 252 neighbors.
+
+```{r gwr-bandwidth}
+bw_gwr <- bw.gwr(
+  formula  = gwr_form,
+  data = dat_gwr,
+  approach = "AICc",
+  kernel   = "bisquare",
+  adaptive = TRUE
+)
+bw_gwr
+```
+
+Here, the GWR model is built.
+
+```{r gwr-model}
+m_gwr <- gwr.basic(
+  formula  = gwr_form,
+  data     = dat_gwr,
+  bw       = bw_gwr,
+  kernel   = "bisquare",
+  adaptive = TRUE
+)
+
+print(m_gwr)
+```
+
+The global regression baseline is shown for comparison. The adaptive bandwidth is confirmed at 252 nearest neighbors, out of 2,271 total tracts in the data. The model summary tables shows the range of effects each variable has, depending on it's geographic location. The intercept represents the local baseline, and it demonstrates a range from -0.25 to +1.84 (on the logit scale). When comparing the model fits, the r-squared jumped from 0.024 in the global model to 0.216 in the GWR. AIC also drops from 3917 to 3722.
+
+### Multiscale Geographically Weighted Regression
+
+As a final modeling extension, a more advanced MGWR is also employed. Now, each covariate gets it's own bandwidth. This contribution allows for the interpretation of the spatial scale on which each predictor operates within the model. For computational limits, the maximum iterations is set to 30 and the threshold to 1e-4.
+
+```{r mgwr-model}
+m_mgwr <- gwr.multiscale(
+  formula = gwr_form, data = dat_gwr,
+  kernel = "bisquare", adaptive = TRUE,
+  criterion = "dCVR",      
+  max.iterations = 30,
+  threshold = 1e-4          
+)
+
+print(m_mgwr)
+
+print(m_mgwr$GW.arguments$bws)
+```
+
+With covariates operating on their appropriate spatial scale, the r-squared jumps to 0.276. The AIC also makes this the best fitting model across all specifications. The bandwidths reveal the scale of operation for each covariate.
+
+The intercept has a bandwidth of 41, meaning it is extremely locally dependent. Tourism operates at a bandwidth of 694 and commercial ratio at a bandwidth of 390, signifying their regional variation. making is a mid-local heterogeneous covariate.
+
+Density (1,510) and accessibility (1108) both operate at a broader scale. Contact opportunity (2086) and vulnerability (2,242) operate at almost a global scale considering the whole tract sample of 2,271. Vulnerability operating at a global scale is expected, as the index only exists at the broader district measure.
+
+The coefficient summary table shows that the intercept has the widest range of any term by far, which is predicted by the small bandwidth size. The range is from +0.28 to +1.73 across the city (the periphery no longer being negative).
+
+This addresses RQ3, and shows that diversity in Madrid is governed by processes that operate a different spatial scales simultaneously.
+
+Data is saved for later visualization
+
+```{r mgwr-save}
+mgwr_out <- sf::st_as_sf(m_mgwr$SDF) # local coefficients per tract
+
+mgwr_out$cod_seccio <- dat_sr$cod_seccio
+sf::st_write(mgwr_out, here("outputs", "mgwr_coefficients.gpkg"),
+             delete_dsn = TRUE)
+```
+
+# 5. Table Preparation - Final Model Comparison
+
+```{r table-prep}
+robust_tidy <- function(m) {
+  ct <- lmtest::coeftest(m, vcov. = sandwich::vcovHC(m, type = "HC0"))
+  tibble::as_tibble(ct[, , drop = FALSE], rownames = "term") |>
+    setNames(c("term", "estimate", "std_error", "z", "p_value")) |>
+    dplyr::mutate(dev_expl = round(1 - m$deviance / m$null.deviance, 3),
+                  n = stats::nobs(m))
+}
+
+coef_table <- purrr::imap_dfr(
+  list(baseline = m_5, foreign = m_extranjero,
+       subdomains = m_subdomains, combined = m_both),
+  ~ robust_tidy(.x) |> dplyr::mutate(model = .y)
+)
+readr::write_csv(coef_table, here("outputs", "final_coef_table.csv"))
+
+saveRDS(
+  list(glm = list(m_5 = m_5, m_extranjero = m_extranjero,
+                  m_subdomains = m_subdomains, m_both = m_both),
+       spatial = list(ols = m_ols, sar = m_sar, sem = m_sem, sdm = m_sdm),
+       gwr = m_gwr, mgwr = m_mgwr, kmeans = km_final),
+  here("outputs", "final_models.rds")
+)
+```
+
+```{r}
+spatial_comp <- tibble::tibble(
+  Model = c("OLS","SAR","SEM","SDM","GWR","MGWR"),
+  AIC   = c(AIC(m_ols), AIC(m_sar), AIC(m_sem), AIC(m_sdm), NA, NA)
+)
+readr::write_csv(spatial_comp, here("outputs","spatial_model_comparison.csv"))
+```

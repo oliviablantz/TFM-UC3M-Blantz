@@ -1,0 +1,1045 @@
+---
+title: "TFM: Appendix & Figures"
+subtitle: "Commercial Diversity and Urban Privilege: Testing Gómez-Varo et al.’s Framework in Madrid"
+author:
+  - name: Olivia Blantz
+    affiliations:
+      - name: Univeristy Carlos III, Madrid
+        department: Master in Computational Social Science
+format:
+  html:
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+editor:
+  markdown:
+    wrap: 72
+---
+
+# Summary
+
+This script creates and exports the tables and figures for the project,
+pulling from the previous data exports from the modeling script.
+
+## Table of Contents
+
+[SET UP]
+
+[BODY TABLES]
+
+[BODY FIGURES]
+
+[APPENDIX TABLES]
+
+[APPENDIX FIGURES]
+
+# SET UP
+
+```{r setup}
+# tables
+library(gt)
+library(here)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(sandwich)
+library(lmtest)  
+
+# plots
+library(tidyverse)
+library(ggplot2)
+library(sf)
+library(scales)
+library(viridis)
+library(patchwork)
+library(cowplot)
+library(ggrepel)
+library(showtext)
+library(stringr)
+library(cluster) 
+library(spdep)
+library(latex2exp)
+
+tab_dir <- here("outputs", "appendix_tables")
+fig_dir <- here("outputs", "appendix_figures")
+dir.create(tab_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## English translation
+
+```{r labels}
+var_labels <- c(
+  cluster                = "Cluster",
+  n                      = "n",
+  cfmix_fixed            = "CFMIX",
+  ivu_agregado           = "Vulnerability (IVU)",
+  pct_viviendas_tur      = "Tourism",
+  pct_viviendas_tur_log  = "Tourism (log)",
+  commercial_ratio       = "Commercial ratio",
+  densidad_pob           = "Population density (inhab/km2)",
+  accessibility          = "Accessibility",
+  contact_opportunity    = "Contact opportunity",
+  pct_nacido_fuera       = "Foreign-born (%)",
+  pct_envej              = "Aging (% over 65)",
+  renta_hogar            = "Mean household income (thousand \u20AC)",
+  ivu_bienestar          = "Vulnerability: well-being",
+  ivu_medio_ambiente     = "Vulnerability: environment",
+  ivu_economia           = "Vulnerability: economy",
+  ivu_salud              = "Vulnerability: health",
+  ivu_educacion          = "Vulnerability: education",
+  pct_health             = "Health & social assistance",
+  pct_education          = "Education",
+  pct_food_retail        = "Food retail",
+  pct_restaurants_bars   = "Restaurants & bars",
+  pct_personal_services  = "Personal services",
+  pct_personal_equipment = "Personal equipment",
+  pct_household_equipment= "Household equipment",
+  pct_repairing          = "Repairing",
+  pct_cleaning_services  = "Cleaning & maintenance",
+  pct_cultural           = "Cultural facilities",
+  pct_sports             = "Sports",
+  pct_leisure            = "Leisure",
+  pct_convenience_goods  = "Convenience goods",
+  pct_real_estate        = "Real estate",
+  pct_finance            = "Finance",
+  pct_motor_vehicle      = "Motor vehicle",
+  pct_others             = "Others",
+  `(Intercept)`          = "Intercept",
+  baseline               = "Baseline",
+  foreign                = "+ Foreign-born",
+  subdomains             = "IVU subdomains",
+  combined               = "Combined"
+)
+
+en <- function(x) {
+  x   <- as.character(x)
+  out <- unname(var_labels[x])
+  ifelse(is.na(out), x, out)
+}
+rename_en <- function(df) setNames(df, en(names(df)))
+clab <- function(x) {
+  x <- as.character(x)
+  ifelse(x == "Overall", "Overall", paste("Cluster", x))
+}
+```
+
+## Fonts
+
+```{r fonts}
+FONT <- "serif"
+.ok <- tryCatch({
+  sysfonts::font_add("TNR",
+                     regular    = "Times New Roman.ttf",
+                     bold       = "Times New Roman Bold.ttf",
+                     italic     = "Times New Roman Italic.ttf",
+                     bolditalic = "Times New Roman Bold Italic.ttf"); TRUE
+}, error = function(e) FALSE)
+if (!.ok) .ok <- tryCatch({ sysfonts::font_add_google("Tinos", "TNR"); TRUE },
+                          error = function(e) FALSE)
+if (.ok) FONT <- "TNR"
+showtext_auto()
+showtext_opts(dpi = 300)
+```
+
+## Table aesthetic
+
+```{r table-theme}
+apa_table <- function(df, number, title,
+                      source = "Source: own elaboration.") {
+  gt(df) |>
+    tab_source_note(source_note = md(paste0("*", source, "*"))) |>
+    opt_align_table_header(align = "left") |>
+    tab_options(
+      table.font.names           = c("Times New Roman", "Times", "serif"),
+      table.font.size            = px(17),
+      heading.title.font.size    = px(19),
+      heading.subtitle.font.size = px(17),
+      heading.title.font.weight  = "bold",
+      heading.align              = "left",
+      source_notes.font.size     = px(14),
+      heading.border.bottom.style       = "none",
+      table.border.top.style            = "none",
+      table.border.bottom.style         = "none",
+      column_labels.border.top.style    = "solid",
+      column_labels.border.top.width    = px(2),
+      column_labels.border.top.color    = "black",
+      column_labels.border.bottom.style = "solid",
+      column_labels.border.bottom.width = px(1),
+      column_labels.border.bottom.color = "black",
+      table_body.hlines.style           = "none",
+      table_body.border.bottom.style    = "solid",
+      table_body.border.bottom.width    = px(2),
+      table_body.border.bottom.color    = "black",
+      data_row.padding                  = px(4)
+    )
+}
+
+# for built gt object.
+apa_style <- function(gt_tbl, number, title,
+                      source = "Source: own elaboration.") {
+  gt_tbl |>
+    tab_source_note(source_note = md(paste0("*", source, "*"))) |>
+    opt_align_table_header(align = "left") |>
+    tab_options(
+      table.font.names           = c("Times New Roman", "Times", "serif"),
+      table.font.size            = px(16),
+      heading.title.font.size    = px(19),
+      heading.subtitle.font.size = px(17),
+      heading.title.font.weight  = "bold",
+      heading.align              = "left",
+      source_notes.font.size     = px(14),
+      row_group.font.weight      = "bold",
+      heading.border.bottom.style       = "none",
+      table.border.top.style            = "none",
+      table.border.bottom.style         = "none",
+      column_labels.border.top.style    = "solid",
+      column_labels.border.top.width    = px(2),
+      column_labels.border.top.color    = "black",
+      column_labels.border.bottom.style = "solid",
+      column_labels.border.bottom.width = px(1),
+      column_labels.border.bottom.color = "black",
+      table_body.hlines.style           = "none",
+      table_body.border.bottom.style    = "solid",
+      table_body.border.bottom.width    = px(2),
+      table_body.border.bottom.color    = "black",
+      data_row.padding                  = px(4)
+    )
+}
+
+save_png <- function(gt_tbl, file) {
+  gtsave(gt_tbl, filename = file.path(tab_dir, file), zoom = 3, expand = 8)
+}
+```
+
+## Figure aesthetic and palettes
+
+```{r fig-theme}
+MAP_OPTION    <- "mako"
+MAP_DIRECTION <- -1 #darker higher
+
+map_fill <- function(name, limits = NULL, breaks = waiver(),
+                     labels = waiver(), na.value = "grey90") {
+  scale_fill_viridis_c(name = name, option = MAP_OPTION,
+                       direction = MAP_DIRECTION, limits = limits,
+                       breaks = breaks, labels = labels, na.value = na.value)
+}
+
+cluster_labels <- c("1" = "Peripheral institutional",
+                    "2" = "Diverse-vulnerable south",
+                    "3" = "Central tourist core",
+                    "4" = "Privileged balanced arc")
+
+cluster_palette_paper <- c(
+  "Peripheral institutional"  = "#228833",
+  "Diverse-vulnerable south"  = "#66CCEE",  
+  "Privileged balanced arc"   = "#CCBB44",
+  "Central tourist core"      = "#AA3377")  
+
+# map theme
+theme_madrid_paper <- function(base_size = 15, base_family = FONT) {
+  theme_minimal(base_size = base_size, base_family = base_family) +
+    theme(
+      plot.title    = element_text(face = "bold", size = base_size + 4, color = "black", margin = margin(b = 4)),
+      plot.subtitle = element_text(size = base_size - 1, color = "grey30", margin = margin(b = 10), lineheight = 1.05),
+      plot.caption  = element_text(size = base_size - 3, color = "grey45", hjust = 0, margin = margin(t = 8)),
+      legend.position  = "right",
+      legend.title     = element_text(face = "bold", size = base_size - 1),
+      legend.text      = element_text(size = base_size - 2),
+      panel.grid.major = element_line(color = "grey90", linewidth = 0.3),  # grid
+      panel.grid.minor = element_blank(),
+      panel.border     = element_rect(color = "grey75", fill = NA, linewidth = 0.4),
+      axis.text  = element_blank(),
+      axis.ticks = element_blank(),
+      axis.title = element_blank(),
+      plot.background  = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA),
+      plot.margin   = margin(12, 12, 12, 12))
+}
+
+centro_bbox <- st_bbox(c(xmin = 438200, ymin = 4470500,
+                         xmax = 443000, ymax = 4476200), crs = 25830)
+
+save_fig <- function(plot, file, width, height, bg = "white") {
+  ggsave(file.path(fig_dir, file), plot, width = width, height = height,
+         dpi = 300, bg = bg)
+}
+```
+
+## Load data from the modeling script
+
+```{r load-data}
+# table data
+features        <- read_csv(here("outputs", "features_sec.csv"))
+cluster_profile <- read_csv(here("outputs", "final_cluster_profile.csv"))
+activity_table  <- read_csv(here("outputs", "final_cluster_activity_weights.csv"))
+descriptive_tbl <- read_csv(here("outputs", "final_cluster_descriptive_vars.csv"))
+threshold_tbl   <- read_csv(here("outputs", "threshold_sensitivity_table.csv"))
+coef_tbl        <- read_csv(here("outputs", "final_coef_table.csv"))
+
+# cluster assingments
+cluster_path <- here("outputs", "final_cluster_assignments.csv")
+
+if (file.exists(cluster_path)) {
+  clusters <- read_csv(cluster_path) |>
+    mutate(cod_seccio = sprintf("%05d", as.integer(cod_seccio)))
+  
+  features <- features |>
+    left_join(clusters, by = "cod_seccio")
+}
+
+# spatial data
+secciones <- st_read(
+  here("DATA", "Secciones_Censales", "SECCIONES_CENSALES.shp"),
+  quiet = TRUE
+) |>
+  mutate(cod_seccio = sprintf("%05d", as.integer(COD_SECCIO))) |>
+  group_by(cod_seccio) |>
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+
+# spatial analysis datasets
+dat_sf <- secciones |>
+  inner_join(features, by = "cod_seccio") |>
+  filter(!is.na(cfmix_fixed), total_points >= 5)
+
+dat_cl <- dat_sf |>
+  filter(!is.na(cluster)) |>
+  mutate(
+    cluster_label = factor(
+      cluster_labels[as.character(cluster)],
+      levels = names(cluster_palette_paper)
+    )
+  )
+
+# districts
+districts <- secciones |>
+  mutate(cod_distrito = substr(cod_seccio, 1, 2)) |>
+  group_by(cod_distrito) |>
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+district_labels <- dat_sf |>
+  filter(
+    nom_distrito %in% c(
+      "Centro",
+      "Chamartin",
+      "Salamanca",
+      "Puente de Vallecas",
+      "Usera",
+      "Villaverde",
+      "Carabanchel",
+      "Hortaleza",
+      "Chamberi"
+    )
+  ) |>
+  group_by(nom_distrito) |>
+  summarise(geometry = st_union(geometry), .groups = "drop") |>
+  st_centroid()
+
+# MGWR coefficients 
+mgwr_path <- here("outputs", "mgwr_coefficients.gpkg")
+
+mgwr_sf <- if (file.exists(mgwr_path)) {
+  st_read(mgwr_path, quiet = TRUE)
+} else {
+  NULL
+}
+```
+
+------------------------------------------------------------------------
+
+# BODY TABLES
+
+## Table 1: Variable Construction Comparison (Madrid vs. Barcelona)
+
+```{r table1-variables}
+table1 <- tibble::tribble(
+  ~Variable, ~Construction, ~Comparability,
+
+  "CFMIX",
+  "Shannon entropy over the 17 activity types, normalized by ln 17.<sup>1</sup>",
+  "Identical",
+
+  "Activity weights",
+  "Establishments in category X / tract total.<sup>1</sup>",
+  "Identical",
+
+  "Commercial ratio",
+  "% commercial built surface; block-level, area-joined (mean) to tract.<sup>2</sup>",
+  "Identical methodology, judgement calls of commercial built category definitions",
+
+  "Population density",
+  "Inhabitants / square kilometer.<sup>3</sup>",
+  "Proxy: measured directly at section level rather than aggregated from grid to tracts",
+
+  "Accessibility",
+  "Z-score of weighted transit distance (TPDIST, inverted), grid-based.<sup>4</sup>",
+  "Proxy: identical TPDIST formula; excludes the pedestrian street-design components",
+
+  "Contact opportunity",
+  "Z-score composite of intersection density, park/plaza distance (PPDIST), and benches; grid-based.<sup>5</sup>",
+  "Proxy: excludes wifi-hotspot and betweenness components",
+  
+  "Tourist accomodation ratio",
+  "% tourist accommodation / total housing.<sup>6</sup>",
+  "Identical",
+  
+
+  "Urban vulnerability",
+  "Madrid Urban Vulnerability Index (IVU) <sup>7</sup>",
+  "Proxy: Madrid specific and different index from Barcelona, both original and Madrid variable operate above tract scale"
+)
+
+t1 <- table1 |>
+  gt() |>
+  fmt_markdown(columns = everything()) |>
+  cols_label(Construction = "Construction (Madrid)") |>
+  cols_width(Variable ~ px(120), Construction ~ px(300), Comparability ~ px(230)) |>
+  cols_align("left", columns = everything()) |>
+  apa_style(
+    "1", "Madrid variable construction and comparability with Barcelona - G\u00F3mez-Varo et al. (2024)",
+    source = paste0(
+      "Source: own elaboration from, (1) Censo de Locales (Apr 2024) + Equipamientos Municipales (Feb 2026); ",
+      "(2) Spanish Cadastre (2026); (3) INE / Madrid demographic shapefile (2025); ",
+      "(4) Madrid City Council Open Data (Metro, Cercan\u00EDas, EMT, BiciMAD); ",
+      "(5) OpenStreetMap + Madrid City Council Open Data; (6) INE; (7) Madrid City Council IVU (district level)."
+    )
+  )
+
+save_png(t1, "table_variables_comparison.png")
+t1
+```
+
+## Table 2: Fractional logit results
+
+```{r table2-glm}
+glm_fits <- readRDS(here("outputs", "final_models.rds"))$glm
+dev_map  <- c(baseline = "m_5", foreign = "m_extranjero",
+              subdomains = "m_subdomains", combined = "m_both")  
+
+dev_row <- tibble(
+  term  = "Deviance explained",
+  model = names(dev_map),
+  cell  = vapply(dev_map, function(obj) {
+    m <- glm_fits[[obj]]
+    sprintf("%.3f", 1 - m$deviance / m$null.deviance)
+  }, character(1))
+)
+
+coef_wide <- coef_tbl |>
+  mutate(stars = case_when(p_value < .001 ~ "***",
+                           p_value < .01  ~ "**",
+                           p_value < .05  ~ "*",
+                           p_value < .1   ~ ".",
+                           TRUE           ~ ""),
+         cell  = paste0(sprintf("%.3f", estimate), stars)) |>
+  select(term, model, cell) |>
+  bind_rows(dev_row) |>
+  pivot_wider(names_from = model, values_from = cell) |>
+  select(term, any_of(c("baseline", "foreign", "subdomains", "combined"))) |>
+  mutate(across(-term, ~ tidyr::replace_na(., "\u2014"))) |>
+  mutate(term = if_else(term == "Deviance explained", term, en(term))) |>
+  rename(Predictor = term) |>
+  rename_with(en, .cols = -Predictor)
+
+coef_wide |>
+  apa_table("2", "Fractional logit coefficients across model specifications",
+            source = "Source: own elaboration. Robust (HC0) SEs. Deviance explained = 1 \u2212 (residual/null deviance). *** p<.001, ** p<.01, * p<.05, . p<.1. All predictors standardized") |>
+  save_png("table_coefficients.png")
+```
+
+## Table 3 : Cluster Profile
+
+```{r table3-cluster-profile}
+cluster_profile |>
+  transmute(Typology = cluster_labels[as.character(cluster)],
+            CFMIX = cfmix_fixed, Vulnerability = ivu_agregado, n = n) |>
+  filter(!is.na(Typology)) |>
+  gt() |>
+  fmt_number(c(CFMIX), decimals = 3) |>
+  fmt_number(c(Vulnerability), decimals = 2) |>
+  apa_style("3b", "Cluster profiles") |>
+  save_png("table_cluster_profiles.png")
+```
+
+------------------------------------------------------------------------
+
+# BODY FIGURES
+
+## Figure 1: Predictors on maps
+
+```{r fig1-map-predictors}
+panel_vars <- c(
+  densidad_pob        = "Population density",
+  commercial_ratio    = "Commercial ratio",      
+  contact_opportunity = "Contact opportunity",
+  accessibility       = "Accessibility",
+  ivu_agregado        = "Urban vulnerability (IVU)",
+  pct_viviendas_tur   = "Tourist accommodation")
+
+# standardize variables
+inputs_long <- dat_sf |>
+  select(all_of(names(panel_vars))) |>
+  mutate(across(all_of(names(panel_vars)), ~ as.numeric(scale(.x)))) |>
+  pivot_longer(all_of(names(panel_vars)), names_to = "var", values_to = "z") |>
+  mutate(var = factor(panel_vars[var], levels = unname(panel_vars)))
+
+fig_pred <- ggplot() +
+  geom_sf(data = inputs_long, aes(fill = z), color = NA) +
+  geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.15) +
+  coord_sf(datum = sf::st_crs(25830)) +
+  facet_wrap(~ var, nrow = 2) +
+  scale_fill_viridis_c(
+    name = "Standardized\nscore", option = MAP_OPTION, direction = MAP_DIRECTION,
+    breaks = c(-2, 0, 2), labels = c("Low", "Mean", "High"),
+    oob = scales::squish, limits = c(-2.5, 2.5), na.value = "grey90") +
+  labs(caption = "Source: own elaboration, Madrid City Council Open Data (2024).") +
+  theme_madrid_paper() +
+  theme(strip.text = element_text(face = "bold", size = 15, margin = margin(b = 6)))
+
+save_fig(fig_pred, "fig_predictor_maps.png", 13, 9)
+fig_pred
+```
+
+## Figure 2: CFMIX map (quintile-bins)
+
+```{r fig2-cfmix-map, fig.width=14, fig.height=11}
+##quintile-binned for legibility
+cfmix_breaks <- quantile(dat_sf$cfmix_fixed, probs = seq(.1, .9, .1), na.rm = TRUE)
+
+# shared binned scale
+scale_cfmix_binned <- function(guide = "coloursteps") {
+  scale_fill_viridis_b(
+    name = "CFMIX\n(quintiles)",
+    option = MAP_OPTION, direction = MAP_DIRECTION,
+    breaks = cfmix_breaks,
+    labels = function(b) sprintf("%.2f", b),
+    na.value = "grey90",
+    guide = guide)
+}
+
+fig2_main <- ggplot() +
+  geom_sf(data = dat_sf, aes(fill = cfmix_fixed), color = NA) +
+  geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.3) +
+  geom_rect(aes(xmin = centro_bbox$xmin, xmax = centro_bbox$xmax,
+                ymin = centro_bbox$ymin, ymax = centro_bbox$ymax),
+            fill = NA, color = "grey40", linewidth = 0.6) +
+  coord_sf(datum = sf::st_crs(25830)) +
+  scale_cfmix_binned() +
+  labs(caption = "Source: own elaboration from Madrid City Council data (2024).") +
+  theme_madrid_paper() +
+  theme(legend.key.height = unit(34, "pt"),
+        plot.margin = margin(12, 12, 30, 12))
+
+# central inset 
+dat_centro <- st_crop(dat_sf, centro_bbox)
+fig2_inset <- ggplot(dat_centro) +
+  geom_sf(aes(fill = cfmix_fixed), color = "white", linewidth = 0.06) +
+  scale_cfmix_binned(guide = "none") +
+  labs(title = "City centre") +
+  theme_void(base_size = 11, base_family = FONT) +
+  theme(plot.title = element_text(face = "bold", size = 13, hjust = 0.5,
+                                  color = "black", margin = margin(b = 2)),
+        panel.border = element_rect(color = "grey60", fill = NA, linewidth = 0.6),
+        plot.background = element_rect(fill = "white", color = NA),
+        plot.margin = margin(2, 2, 2, 2))
+
+#join with inset
+fig2 <- ggdraw(fig2_main) +
+  draw_plot(fig2_inset, x = -0.02, y = 0.06, width = 0.32, height = 0.32)
+
+save_fig(fig2, "fig_cfmix_map.png", 14, 11)
+fig2
+```
+
+## Figure 3: Cluster Map
+
+```{r fig3-cluster-map, fig.width=13, fig.height=11, eval=("cluster" %in% names(dat_sf))}
+fig3 <- ggplot() +
+  geom_sf(data = dat_cl, aes(fill = cluster_label), color = NA) +
+  geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.3) +
+  geom_label_repel(data = district_labels,
+                   aes(label = nom_distrito, geometry = geometry),
+                   stat = "sf_coordinates", family = FONT, fontface = "bold",
+                   size = 4, fill = alpha("white", 0.75), color = "black",
+                   label.size = 0.15, label.r = unit(0.12, "lines"),
+                   segment.color = "grey45", min.segment.length = 0, seed = 7) +
+  scale_fill_manual(name = "Commercial typology", values = cluster_palette_paper) +
+  coord_sf(datum = sf::st_crs(25830)) +
+  labs(caption = "Source: own elaboration.") +
+  theme_madrid_paper()      
+
+save_fig(fig3, "fig_cluster_map.png", 12, 12)
+fig3
+```
+
+## Figure 4: MGWR local tourism map
+
+```{r fig4-mgwr-tourism, fig.width=12, fig.height=11, eval=!is.null(mgwr_sf)}
+tourism_col <- intersect(names(mgwr_sf),
+  c("pct_viviendas_tur", "tourism", "Tourism", "tourist_accommodation"))[1]
+
+if (!is.na(tourism_col)) {
+  lim <- max(abs(mgwr_sf[[tourism_col]]), na.rm = TRUE)
+
+  fig4 <- ggplot() +
+    geom_sf(data = mgwr_sf, aes(fill = .data[[tourism_col]]), color = NA) +
+    geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.25) +
+    coord_sf(datum = sf::st_crs(25830)) +
+    # diverging color scale
+    scale_fill_gradient2(
+      name = "Local tourism\ncoefficient",
+      low  = "#AA3377", 
+      mid  = "#F2EEE9",   
+      high = "#4477AA", 
+      midpoint = 0, limits = c(-lim, lim),
+      na.value = "grey85") +
+    labs(
+      caption  = "Source: own elaboration"
+    ) +
+    theme_madrid_paper()
+
+  save_fig(fig4, "fig_mgwr_tourism.png", 12, 11)
+  fig4
+}
+```
+
+------------------------------------------------------------------------
+
+# APPENDIX TABLES
+
+## Table A.1: Madrid CNAE Classification
+
+```{r tablea-activity-classification}
+cat_meta <- tribble(
+  ~group,                       ~num, ~category,                          ~pct_col,                  ~examples,
+  "Basic services & equipment",   1,  "Food retail",                      "pct_food_retail",         "Bakeries, butchers, fishmongers, greengrocers, convenience stores, markets, prepared meals",
+  "Basic services & equipment",   2,  "Education",                        "pct_education",           "Schools (public/private), language and adult education, vocational training, driving schools",
+  "Basic services & equipment",   3,  "Health & social assistance",       "pct_health",              "Medical and physiotherapy consultations, clinics/hospitals, orthopaedics, residential social care, childcare",
+  "Basic services & equipment",   4,  "Convenience goods (non-food)",     "pct_convenience_goods",   "Pharmacies, herbalists, tobacconists, fuel stations, drugstore/perfumery, bazaars",
+  "Personal",                     5,  "Personal services",                "pct_personal_services",   "Hairdressers, beauty salons, tanning, tattoo, spas/saunas, locutorios",
+  "Personal",                     6,  "Personal equipment",               "pct_personal_equipment",  "Clothing, footwear and leather goods, jewellery and watches, optical, sporting goods, second-hand",
+  "Household",                    7,  "Household equipment",              "pct_household_equipment", "Furniture, home textiles, appliances, electronics, hardware/DIY, lighting, telephony retail, flowers, pet retail",
+  "Household",                    8,  "Repairing",                        "pct_repairing",           "Computer, footwear and bicycle repair, clothing alterations, machinery repair",
+  "Household",                    9,  "Cleaning & maintenance services",  "pct_cleaning_services",   "Laundry and dry cleaning, building cleaning, gardening",
+  "Entertainment",               10,  "Cultural facilities",              "pct_cultural",            "Libraries, museums, theatres, art galleries, cinemas, cultural centres",
+  "Entertainment",               11,  "Leisure",                          "pct_leisure",             "Toy, book, music, stationery and art shops",
+  "Entertainment",               12,  "Sports",                           "pct_sports",              "Gyms, sports clubs, swimming pools, sports facilities",
+  "Restoration & hospitality",   13,  "Restaurants, bars & hospitality",  "pct_restaurants_bars",    "Bars, cafeterias, restaurants, fast food, discotheques, hotels, hostels and pensions",
+  "Finances",                    14,  "Finance",                          "pct_finance",             "Banks, savings institutions, insurance, currency exchange",
+  "Finances",                    15,  "Real estate",                      "pct_real_estate",         "Real estate agencies",
+  "Others",                      16,  "Motor vehicle goods & services",   "pct_motor_vehicle",       "Vehicle and motorcycle sales and repair, parts and accessories, vehicle rental",
+  "Others",                      17,  "Others",                           "pct_others",              "Veterinary services, travel agencies, photography"
+)
+
+counts <- features |>
+  filter(!is.na(total_points)) |>
+  summarise(across(all_of(cat_meta$pct_col),
+                   ~ round(sum(.x / 100 * total_points, na.rm = TRUE)))) |>
+  pivot_longer(everything(), names_to = "pct_col", values_to = "n")
+
+crosswalk <- cat_meta |>
+  left_join(counts, by = "pct_col") |>
+  mutate(share = round(100 * n / sum(n), 1),
+         group = factor(group, levels = c(
+           "Basic services & equipment", "Personal", "Household",
+           "Entertainment", "Restoration & hospitality", "Finances", "Others")))
+
+crosswalk |>
+  select(group, num, category, examples, n, share) |>
+  gt(groupname_col = "group") |>
+  cols_label(num = "No.",
+             category = "Activity Category",
+             examples = "Madrid CNAE activities",
+             n = "Establishments", share = "Share (%)") |>
+  fmt_number(columns = n, decimals = 0, use_seps = TRUE) |>
+  fmt_number(columns = share, decimals = 1) |>
+  cols_align("left", columns = c(category, examples)) |>
+  cols_align("right", columns = c(num, n, share)) |>
+  cols_width(num ~ px(38), category ~ px(170), examples ~ px(380),
+             n ~ px(100), share ~ px(70)) |>
+  apa_style("A.1",
+            "Crosswalk of Madrid activities to the 17 G\u00F3mez-Varo et al. (2024) categories",
+            source = "Source: own elaboration. Shares are city-wide establishment shares") |>
+  save_png("tableA1_crosswalk.png")
+```
+
+## Table A.2: Coefficient stability across establishment thresholds
+
+```{r tablea-thresholds}
+threshold_tbl |>
+  mutate(predictor = en(predictor)) |>
+  rename(Predictor = predictor) |>
+  apa_table("A.2", "Coefficient stability across establishment thresholds",
+            source = "Source: own elaboration. Robust (HC0) SEs. *** p<.001, ** p<.01, * p<.05, . p<.1") |>
+  save_png("tableA_threshold.png")
+```
+
+## Table A.3: Fractional Logit Controlled for Tract Area.
+
+```{r tablea-tract-area}
+# tract areas
+sec_area <- secciones |>
+  mutate(area_km2 = as.numeric(st_area(geometry)) / 1e6) |>
+  st_drop_geometry() |>
+  select(cod_seccio, area_km2)
+
+# same sample as the baseline 
+varo6 <- c("commercial_ratio", "densidad_pob", "accessibility",
+           "contact_opportunity", "ivu_agregado", "pct_viviendas_tur")
+zscore <- function(x) as.numeric(scale(x))
+
+dat_rob <- features |>
+  left_join(sec_area, by = "cod_seccio") |>
+  filter(!is.na(cfmix_fixed), total_points >= 5,
+         if_all(all_of(varo6), ~ !is.na(.x)), !is.na(area_km2), area_km2 > 0) |>
+  mutate(log_area      = log(area_km2),
+         log_estab_den = log(total_points / area_km2)) |>
+  mutate(across(all_of(c(varo6, "log_area", "log_estab_den")),
+                zscore, .names = "{.col}_z"))
+
+# fractional logit: baseline and + tract area
+zt     <- paste0(varo6, "_z")
+fit_fl <- function(terms)
+  glm(reformulate(terms, response = "cfmix_fixed"),
+      data = dat_rob, family = quasibinomial("logit"))
+
+m_base <- fit_fl(zt)
+m_area <- fit_fl(c(zt, "log_area_z"))
+
+# Robust (HC0) coefficients 
+robust_tidy <- function(m, label) {
+  ct  <- coeftest(m, vcov = vcovHC(m, type = "HC0"))
+  est <- ct[, 1]                      
+  pv  <- ct[, ncol(ct)]              
+  st  <- as.character(cut(pv, c(-Inf, .001, .01, .05, .1, Inf),
+                          c("***", "**", "*", ".", "")))
+  tibble(term = rownames(ct),
+         !!label := sprintf("%.3f%s", est, st))
+}
+
+relabel <- function(x) {
+  x <- sub("_z$", "", x)
+  x <- dplyr::recode(x, log_area = "Tract area (log)", `(Intercept)` = "Intercept")
+  en(x)
+}
+
+ord <- c("Intercept", "Commercial ratio", "Population density (inhab/km2)",
+         "Accessibility", "Contact opportunity", "Vulnerability (IVU)",
+         "Tourism", "Tract area (log)")
+
+robust_compare <- robust_tidy(m_base, "Baseline") |>
+  full_join(robust_tidy(m_area, "+ Tract area"), by = "term") |>
+  mutate(term = relabel(term)) |>
+  mutate(across(-term, ~ tidyr::replace_na(., "\u2014"))) |>
+  arrange(match(term, ord)) |>
+  rename(Predictor = term)
+
+robust_compare |>
+  apa_table(
+    "A.8",
+    "CFMIX robustness to tract size",
+    source = paste0(
+      "Source: own elaboration. Robust (HC0) SEs. *** p<.001, ** p<.01, * p<.05, . p<.1. ",
+      "All predictors standardized"
+    )
+  ) |>
+  save_png("tableA_area_robustness.png")
+```
+
+## Table A.4 Activity Shares by Clusters
+
+```{r tablea-clusters-activity}
+activity_t <- activity_table |>
+  pivot_longer(-cluster, names_to = "activity", values_to = "share") |>
+  mutate(activity = en(activity)) |>                   
+  pivot_wider(names_from = cluster, values_from = share) |>
+  arrange(desc(Overall)) |>                                # rows ordered by citywide mean
+  rename_with(\(x) ifelse(x == "activity", "Activity",
+                          ifelse(x == "Overall", "Overall", paste("Cluster", x))))
+
+activity_t |>
+  apa_table("A.2", "Mean activity-weight share (%) per cluster") |>
+  fmt_number(columns = where(is.numeric), decimals = 1) |>
+  save_png("tableA_activity_weights.png")
+```
+
+## Table A.5: Spatial autocorrelation and SDM motivation
+
+```{r tablea-sdm}
+mods  <- readRDS(here("outputs", "final_models.rds"))
+m_sdm <- mods$spatial$sdm
+varo6 <- c("commercial_ratio","densidad_pob","accessibility",
+           "contact_opportunity","ivu_agregado","pct_viviendas_tur")
+ds <- dat_sf |>
+  filter(!is.na(cfmix_fixed), total_points >= 5,
+         if_all(all_of(varo6), ~ !is.na(.x)),
+         cfmix_fixed > 0, cfmix_fixed < 1)
+nb0  <- poly2nb(ds, queen = TRUE)
+ds   <- ds[card(nb0) > 0, ]
+nb     <- poly2nb(ds, queen = TRUE)
+lw_use <- nb2listw(nb, style = "W", zero.policy = TRUE)
+stopifnot(nrow(ds) == length(residuals(m_sdm)))
+set.seed(42)
+imp   <- spatialreg::impacts(m_sdm, listw = lw_use, R = 1000)
+imp_s <- summary(imp, zstats = TRUE, short = TRUE)
+res  <- imp_s$res        # point estimates: $direct, $indirect, $total
+pzm  <- imp_s$pzmat      # p-values, columns 1=Direct, 2=Indirect, 3=Total
+stars_from_p <- function(p) dplyr::case_when(
+  p < .001 ~ "***", p < .01 ~ "**", p < .05 ~ "*", p < .1 ~ ".", TRUE ~ "")
+# strip suffix
+nm <- sub("\\s*dy/dx$", "", attr(imp, "bnames"))
+impacts_tbl <- tibble(
+  term     = nm,
+  Direct   = paste0(sprintf("%.3f", res$direct),   stars_from_p(pzm[, 1])),
+  Indirect = paste0(sprintf("%.3f", res$indirect), stars_from_p(pzm[, 2])),
+  Total    = paste0(sprintf("%.3f", res$total),    stars_from_p(pzm[, 3]))
+) |>
+  mutate(Predictor = en(term)) |>
+  select(Predictor, Direct, Indirect, Total)
+impacts_tbl |>
+  apa_table(
+    "X", "Direct, indirect, and total impacts from the spatial Durbin model",
+    source = paste0(
+      "Source: own elaboration. Impacts from spatial Durbin model (LeSage & Pace, 2009), ",
+      "simulated over R = 1,000 draws; queen contiguity, row-standardized weights. ",
+      "*** p<.001, ** p<.01, * p<.05, . p<.1. All predictors standardized."
+    )
+  ) |>
+  cols_align("left",  columns = Predictor) |>
+  cols_align("right", columns = c(Direct, Indirect, Total)) |>
+  cols_width(Predictor ~ px(300),
+             Direct ~ px(130), Indirect ~ px(130), Total ~ px(130)) |>
+  save_png("tableX_sdm_impacts.png")
+```
+
+------------------------------------------------------------------------
+
+# APPENDIX FIGURES
+
+## Figure A.1: CFMIX vs. establishment count
+
+```{r figa-cfmix-establishment-count, fig.width=11, fig.height=6.5}
+x_max <- 250
+
+figA1 <- ggplot(dat_sf, aes(total_points, cfmix_fixed)) +
+  geom_point(color = "grey45", alpha = 0.35, size = 1) +
+  geom_smooth(method = "loess", span = 0.6, se = TRUE,
+              color = "#2F3E46", fill = "grey80", linewidth = 1) +
+  scale_x_log10(name = "Total establishments per tract (log scale)",
+                breaks = c(5, 10, 30, 100, 250),
+                limits = c(5, x_max),
+                oob = scales::censor) +
+  scale_y_continuous(name = "CFMIX", limits = c(0, 0.95)) +
+  labs(
+    caption = "Source: own elaboration"
+  ) +
+  theme_minimal(base_size = 14, base_family = FONT) +
+  theme(plot.title = element_text(face = "bold", size = 18),
+        plot.subtitle = element_text(size = 13, color = "grey35", margin = margin(b = 8)),
+        plot.caption = element_text(size = 12, color = "grey45", hjust = 0, margin = margin(t = 8), lineheight = 1.05),
+        panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(color = "grey90", linewidth = 0.3))
+
+save_fig(figA1, "figA_hump.png", 11, 6.5)
+figA1
+```
+
+## Figure A.2: Silhouette and elbow k diagnostic
+
+```{r figa-elbow-silhouette, fig.width=9, fig.height=6}
+
+elbow_vars <- dat_sf |>
+  st_drop_geometry() |>
+  transmute(cfmix_fixed, ivu_agregado, tour_log = log1p(pct_viviendas_tur)) |>
+  filter(if_all(everything(), ~ !is.na(.x))) |>
+  mutate(across(everything(), ~ as.numeric(scale(.x))))
+
+set.seed(7)
+diag_tbl <- tibble(k = 2:8) |>
+  mutate(fit  = map(k, ~ kmeans(elbow_vars, centers = .x, nstart = 25, iter.max = 50)),
+         wss  = map_dbl(fit, "tot.withinss"),
+         sil  = map_dbl(fit, ~ mean(silhouette(.x$cluster, dist(elbow_vars))[, 3])))
+
+set.seed(7)
+wss1 <- kmeans(elbow_vars, centers = 1, nstart = 25, iter.max = 50)$tot.withinss
+wss_tbl <- bind_rows(tibble(k = 1, wss = wss1),
+                     diag_tbl |> select(k, wss))
+
+base_diag_theme <- theme_minimal(base_size = 14, base_family = FONT) +
+  theme(plot.title = element_text(face = "bold", size = 16),
+        plot.subtitle = element_text(size = 12.5, color = "grey35", margin = margin(b = 8)),
+        panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(color = "grey90", linewidth = 0.3))
+
+p_elbow <- ggplot(wss_tbl, aes(k, wss)) +
+  geom_line(color = "#2F3E46", linewidth = 0.9) +
+  geom_point(color = "#2F3E46", size = 2.4) +
+  geom_point(data = filter(wss_tbl, k == 4), color = "#C16E86", size = 4) +
+  annotate("text", x = 4, y = filter(wss_tbl, k == 4)$wss,
+           label = "k = 4", family = FONT, fontface = "bold",
+           color = "#992653", hjust = -0.35, size = 5) +
+  scale_x_continuous(name = "Number of clusters (k)", breaks = 1:8) +
+  scale_y_continuous(name = "Total within-cluster sum of squares") +
+  labs(title = "Elbow") +
+  base_diag_theme
+
+p_sil <- ggplot(diag_tbl, aes(k, sil)) +
+  geom_line(color = "#2F3E46", linewidth = 0.9) +
+  geom_point(color = "#2F3E46", size = 2.4) +
+  geom_point(data = filter(diag_tbl, k == 4), color = "#C16E86", size = 4) +
+  annotate("text", x = 4, y = filter(diag_tbl, k == 4)$sil,
+           label = "k = 4", family = FONT, fontface = "bold",
+           color = "#992653", hjust = -0.35, vjust = -0.6, size = 5) +
+  scale_x_continuous(name = "Number of clusters (k)", breaks = 2:8) +
+  scale_y_continuous(name = "Average silhouette width") +
+  labs(title = "Silhouette") +
+  base_diag_theme
+
+figA2 <- (p_elbow | p_sil) +
+  plot_annotation(
+    caption = "Source: own elaboration.",
+    theme = theme(
+      plot.title    = element_text(family = FONT, face = "bold", size = 19, margin = margin(b = 3)),
+      plot.subtitle = element_text(family = FONT, size = 13, color = "grey30", margin = margin(b = 8)),
+      plot.caption  = element_text(family = FONT, size = 12, color = "grey45", hjust = 0, margin = margin(t = 8))))
+
+save_fig(figA2, "figA_elbow_silhouette.png", 13, 6)
+figA2
+```
+
+## Figure A.3 MGWR coefficients map
+
+```{r figa-mgwr-coeff-map}
+coef_cols <- intersect(names(coef_vars), names(mgwr_sf))
+
+mk_panel <- function(col, title) {
+  lim <- max(abs(mgwr_sf[[col]]), na.rm = TRUE)
+  ggplot() +
+    geom_sf(data = mgwr_sf, aes(fill = .data[[col]]), color = NA) +
+    geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.15) +
+    coord_sf(datum = sf::st_crs(25830)) +
+    scale_fill_gradient2(low = "#AA3377", mid = "#F2EEE9", high = "#4477aa",
+                         midpoint = 0, limits = c(-lim, lim),
+                         guide = "none", na.value = "grey90") +
+    labs(title = title) +
+    theme_madrid_paper() +
+    theme(plot.title = element_text(size = 15, face = "bold"))
+}
+
+panels <- purrr::imap(coef_vars[coef_cols], ~ mk_panel(.y, .x))
+
+key_df <- data.frame(x = seq(-1, 1, length.out = 200), y = 1)
+direction_key <- ggplot(key_df, aes(x, y, fill = x)) +
+  geom_raster() +
+  scale_fill_gradient2(low = "#AA3377", mid = "#F2EEE9", high = "#4477aa",
+                       midpoint = 0, guide = "none") +
+  scale_x_continuous(breaks = c(-1, 0, 1),
+                     labels = c("– impact", "0", "+ impact"),
+                     expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) +
+  theme_void() +
+  theme(axis.text.x = element_text(family = FONT, size = 11, color = "grey45"),
+        plot.margin  = margin(2, 60, 2, 60))
+
+figAx_mgwr_free <- (patchwork::wrap_plots(panels, nrow = 2) / direction_key) +
+  patchwork::plot_layout(heights = c(1, 0.06)) +
+  plot_annotation(
+    caption = "Source: own elaboration. MGWR local coefficients; each panel on its own symmetric scale.",
+    theme = theme(plot.caption = element_text(family = FONT, size = 12,
+                                              color = "grey45", hjust = 0)))
+
+save_fig(figAx_mgwr_free, "figAx_mgwr_coef_panels_free.png", 13, 9.5)
+figAx_mgwr_free
+```
+
+## Figure A.4: MGWR intercept surface
+
+```{r figa-intercept-map, fig.width=12, fig.height=11, eval=!is.null(mgwr_sf)}
+intercept_col <- intersect(names(mgwr_sf),
+  c("Intercept", "intercept", "(Intercept)", "X.Intercept."))[1]
+
+if (!is.na(intercept_col)) {
+  figA4 <- ggplot() +
+    geom_sf(data = mgwr_sf, aes(fill = .data[[intercept_col]]), color = NA) +
+    geom_sf(data = districts, fill = NA, color = "grey35", linewidth = 0.25) +
+    coord_sf(datum = sf::st_crs(25830)) +
+    map_fill("Local\nintercept") +
+    labs(caption = "Source: own elaboration.") +
+    theme_madrid_paper()
+
+  save_fig(figA5, "figA_intercept_map.png", 12, 11)
+  figA5
+}
+```
+
+------------------------------------------------------------------------
+
+# EXTRAS
+
+### Map: Vulnerability vs CFMIX at district level
+
+```{r fig-ivu-cfmix, fig.width=15, fig.height=8}
+district_cfmix <- dat_sf |>
+  st_drop_geometry() |>
+  mutate(cod_distrito = substr(cod_seccio, 1, 2)) |>
+  group_by(cod_distrito) |>
+  summarise(cfmix_mean = mean(cfmix_fixed, na.rm = TRUE), .groups = "drop")
+
+# district-level 
+district_ivu <- dat_sf |>
+  st_drop_geometry() |>
+  mutate(cod_distrito = substr(cod_seccio, 1, 2)) |>
+  group_by(cod_distrito) |>
+  summarise(ivu_mean = mean(ivu_agregado, na.rm = TRUE), .groups = "drop")
+
+districts_dec <- districts |>
+  left_join(district_cfmix, by = "cod_distrito") |>
+  left_join(district_ivu,   by = "cod_distrito")
+
+
+p_cfmix <- ggplot() +
+  geom_sf(data = districts_dec, aes(fill = cfmix_mean), color = "grey35", linewidth = 0.25) +
+  coord_sf(datum = sf::st_crs(25830)) +
+  map_fill("CFMIX\n(district mean)") +      
+  labs(title = "Commercial Diversity (CFMIX)") +
+  theme_madrid_paper() +
+  theme(plot.title = element_text(size = 17), legend.position = "right")
+
+p_vuln <- ggplot() +
+  geom_sf(data = districts_dec, aes(fill = ivu_mean), color = "grey35", linewidth = 0.25) +
+  coord_sf(datum = sf::st_crs(25830)) +
+  map_fill("IVU\n(district)", na.value = "grey90") +
+  labs(title = "Urban Vulnerability (IVU)") +
+  theme_madrid_paper() +
+  theme(plot.title = element_text(size = 17), legend.position = "right")
+
+fig4 <- (p_cfmix | p_vuln) +
+  plot_annotation(
+    caption = "Source: own elaboration, Madrid City Council Open Data (2024). CFMIX aggregated to district",
+    theme = theme(
+      plot.title    = element_text(family = FONT, face = "bold", size = 20, margin = margin(b = 3)),
+      plot.subtitle = element_text(family = FONT, size = 14, color = "grey30", margin = margin(b = 8), lineheight = 1.05),
+      plot.caption  = element_text(family = FONT, size = 12, color = "grey45", hjust = 0, margin = margin(t = 8))))
+
+save_fig(fig4, "fig_cfmix_vulnerability_map.png", 15, 8)
+fig4
+```
+
+### CFMIX Equation
+
+```{r fig-cfmix-equation}
+cfmix_eq <- ggplot() +
+  annotate("text", x = 0, y = 0,
+           label = TeX(r"($\textit{Diversity (CFMIX)} = -1 \left( \frac{\sum_{i=1}^{n} p_i \, \ln(p_i)}{\ln(n)} \right)$)"),
+           size = 9, family = "serif") +
+  theme_void() +
+  theme(plot.margin = margin(20, 20, 20, 20),
+        plot.background = element_rect(fill = "white", color = NA))
+
+ggsave(file.path(fig_dir, "eq_cfmix.png"), cfmix_eq,
+       width = 7, height = 2.2, dpi = 300, bg = "white")
+```

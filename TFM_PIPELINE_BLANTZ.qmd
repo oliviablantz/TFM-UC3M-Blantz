@@ -1,0 +1,2227 @@
+---
+title: "TFM: Data Pipeline"
+author:
+  - name: Olivia Blantz
+    affiliations:
+      - name: University Carlos III, Madrid
+        department: Master in Computational Social Science
+editor: visual
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    code-fold: show
+    theme: sandstone
+    highlight-style: haddock
+    embed-resources: true
+---
+
+## INTRODUCTION
+
+This script documents the data cleaning, processing, and variable construction for my thesis project for the Master's in Computational Social Science at the University of Carlos III. It's goal is to compile the complete data set to examine retail and facility diversity and it's relationship with demographics and built-environment variables in Madrid, Spain.
+
+This project uses open data, drawing from multiple sources, principally from the [Madrid City Council Open Data Portal](https://datos.madrid.es/), along with the Spanish National Statistics Institute (INE), the Spanish Cadastre Electronic Office, and Open Street Map data from the osmdata package in R. All data is sourced from the years 2023-2026 to provide the most recent complete snapshot.
+
+The variables used and constructed for this project follow from Gómez-Varo et al.'s 2024 paper "Unraveling *retail diversity through its spatial relationship with social vulnerability and tourism pressures in Barcelona"*. This is an attempt to reconstruct the original variables with the data available in the Madrid context.
+
+## Table of Contents
+
+The following script will proceed as described below...
+
+[1. SETUP]
+
+[2. LOAD RAW DATA]
+
+[3. INITIAL ANALYSIS OF COMMERCIAL REGISTRY DATA]
+
+[4. BUILD FINAL DATA SPINE]
+
+[5. JOIN COVARIATES]
+
+[6. OUTCOME CONSTRUCTION: RECLASSIFY POINTS INTO GÓMEZ-VARO et al.'s 17 CATEGORIES]
+
+[7. COMPUTE CFMIX OUTCOME]
+
+[8. FINAL DATASET INSPECTION]
+
+[9. VISUALIZATION - EDA]
+
+[10. FINAL ANALYSIS BEFORE MODELING]
+
+------------------------------------------------------------------------
+
+# 1. SETUP {data-link="1. SETUP"}
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(here)
+library(knitr)
+library(scales)
+library(sf)
+library(dplyr)
+library(stringr)
+library(tibble)
+library(broom)
+library(sfnetworks)
+library(tidygraph)
+library(osmdata)
+```
+
+------------------------------------------------------------------------
+
+# 2. LOAD RAW DATA {data-link="2. LOAD RAW DATA"}
+
+Here, the the raw files are loaded for later cleaning and feature engineering.
+
+## 2.1 Commercial Registry (Censo de Locales)
+
+This is a primary data source from which the target variable is computed: retail diversity in each census section in Madrid. The primary data is a csv file with each licensed business in the city. The data used is from April 2024 to avoid issues of seasonal closure.
+
+```{r load-locales}
+locales <- read_delim(
+  here("DATA", "censo-locales", "april_2024_actividades.csv"),
+  delim = ";",
+  locale = locale(encoding = "UTF-8"),
+  show_col_types = FALSE,
+  col_types = cols(.default = col_character())
+) |>
+  clean_names()
+
+nrow(locales)                   
+n_distinct(locales$id_local)        
+ncol(locales)                       
+```
+
+The data set has almost 170k activity rows, with 151k unique premises, and 49 variables.
+
+Here, a check is performed for those premises missing a census section ID code.
+
+```{r usable-section-codes}
+sec_id_check <- locales |>
+  filter(desc_situacion_local == "Abierto") |>
+  mutate(
+    raw_id     = id_seccion_censal_local,
+    parsed_int = suppressWarnings(as.integer(id_seccion_censal_local)),
+    cod_seccio = sprintf("%05d", parsed_int)
+  ) |>
+  summarise(
+    n_open            = n(),
+    n_NA_raw          = sum(is.na(raw_id)),
+    n_blank_raw       = sum(!is.na(raw_id) & str_trim(as.character(raw_id)) == ""),
+    n_zero_raw        = sum(!is.na(raw_id) & str_trim(as.character(raw_id)) == "0"),
+    n_usable          = sum(!is.na(parsed_int) & parsed_int > 0)
+  ) |>
+  mutate(
+    pct_unusable = round(100 * (n_open - n_usable) / n_open, 2)
+  )
+
+print(sec_id_check)
+```
+
+Every open premise in the data has a usable section ID code.
+
+## 2.2 Census Section Shapefile
+
+The shapefile for the studies unit of analysis, census tracts, is loaded from the Madrid City Council Geoportal. This provides the path to join the target variable and other other covariates later.
+
+```{r load-shapefile}
+secciones <- st_read(
+  here("DATA", "Secciones_Censales", "SECCIONES_CENSALES.shp"),
+  quiet = TRUE
+) |>
+  st_transform(25830) |>
+  mutate(cod_seccio = COD_SECCIO)   # used for all joins
+
+names(secciones)
+nrow(secciones)
+```
+
+There is a total of 2,462 census sections.
+
+## 2.3 Rent (section-level income)
+
+Here, the average net household income for each census section is loaded from INE. While this is not an original variable in the Gómez-Varo et al. paper, it is loaded here as a proxy for "urban vulnerability", and it is kept as a sanity check.
+
+```{r load-renta}
+renta_raw <- read_delim(
+  here("DATA", "urban vulnerability", "renta-media-mediana.csv"),
+  delim = ";",
+  locale = locale(encoding = "Latin1", decimal_mark = ","),
+  show_col_types = FALSE
+)
+```
+
+## 2.4 Urban Vulnerability Index
+
+Here, the Madrid Urban Vulnerability Index is loaded as a proxy for Gómez-Varo et al.'s Barcelona specific index. This is only available at the district level. While it is not available at the level of our analysis (census sections), this approach does not differ significantly from that of Gómez-Varo et al. The Barcelona paper uses a similar Urban Vulnerability Index available at the Metropolitan Statistical Area level, also differing from census tract analysis. The years of the data is observed, and data from the year 2024 is used for analysis.
+
+```{r load-ivu}
+ivu_distrito <- read_excel(
+  here("DATA", "urban vulnerability", "urban_vulnerability.xlsx"),
+  sheet = 1
+) |> clean_names()
+
+ivu_barrio <- read_excel(
+  here("DATA", "urban vulnerability", "urban_vulnerability.xlsx"),
+  sheet = 3
+) |> clean_names()
+
+unique(ivu_distrito$fecha_datos) |> sort()
+unique(ivu_barrio$fecha_datos) |> sort()
+```
+
+## 2.5 Demographics shapefile (section-level)
+
+The shapefile at the census section for demographics is loaded for the year 2024 from the Madrid City Council. These, again, will serve as checks and perhaps provide interesting EDA when examining section and neighborhood level differences.
+
+```{r load-demo}
+demo_sec <- st_read(
+  here("DATA", "estructura_demografica_2024", "20240101_estructura_demografica_seccion.shp"),
+  quiet = TRUE
+)
+
+names(demo_sec)
+```
+
+## 2.6 Tourism (INE Tourist Housing)
+
+As a direct proxy for Barcelona's tourism variable, the INE tourist accommodation registry for Madrid is loaded. It provides the percentage of tourist accommodation as a share of housing units in a census tract, from November of 2024.
+
+```{r load-tourism}
+tur_raw <- read_excel(
+  here("DATA", "tourism", "exp_viv_turistica_tabla5_NOV2024.xlsx"),
+  sheet = "Secciones"
+)
+
+names(tur_raw)
+```
+
+## 2.7 Municipal Facilities (Equipamientos Municipales)
+
+This dataset includes facility data to represent those premises contributing to diversity that are not documented in the commercial registry. It includes public centers such as libraries, sports centers, etc.
+
+```{r load-equip}
+equip <- read_delim(
+  here("DATA", "facilities", "equipamientos-municipales-feb_2026.csv"),
+  delim = ";",
+  locale = locale(encoding = "Latin1"),
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+nrow(equip)
+```
+
+There are 6,204 facility observations.
+
+## 2.8 Catastro: CAT alphanumeric and INSPIRE building geometry
+
+The sources used in this section are...
+
+- Sede Electrónica del Catastro (Land Registry), alphanumeric file (CAT format), Province of Madrid, Urban cadastre, extraction date: 23 January 2026.
+- Sede Electrónica del Catastro, INSPIRE Buildings, Madrid municipal (28900)
+
+The first land registry file gives the necessary structure to make the variables total built meters squared, commercial built meters squared, and commercial ratio. This data file provides the breakdown within each individual building. This is the same source used in Gómez-Varo et al.'s analysis, but in the Madrid context.
+
+Gómez-Varo et al. define the commercial ratio variable as "% commercial use/built surface". Therefore, this file is necessary, as the INSPIRE only shows the building-dominant-use. However, the INSPIRE file is needed for the building geometry. The datasets join on ref_catastral/reference.
+
+For computational ease, this file must be processed in chunks by parsing each one and immediately aggregating to the building level. The code runs 100k lines at time. To calculate the commercial spaces, the categories of C and G are used, corresponding with retail and hospitality respectively. These categories are not specified in the original paper, so this decision in defining "commercial space" was taken independently.
+
+NOTE: Claude code aided in the creation of this section.
+
+```{r load-parse-cat}
+cat_dir       <- here("DATA", "catastro", "28_U_23012026_CAT")
+type14_file   <- file.path(cat_dir, "28900_type14.txt")
+
+if (!file.exists(type14_file)) {
+  cat_gz       <- file.path(cat_dir, "28900U_23012026.CAT.gz")
+  cat_unzipped <- file.path(cat_dir, "28900U_23012026.CAT")
+
+  if (!file.exists(cat_unzipped)) {
+    if (!file.exists(cat_gz)) {
+      stop("Cannot find CAT file at: ", cat_gz,
+           "\nMake sure you've downloaded and extracted the Catastro CAT zip.")
+    }
+    message("Decompressing CAT file (one-time, ~30 seconds)...")
+    system(paste0("gunzip -k '", cat_gz, "'"))
+  }
+
+  message("Filtering type 14 records (one-time, ~30 seconds)...")
+  system(paste0("grep '^14' '", cat_unzipped, "' > '", type14_file, "'"))
+}
+
+if (!file.exists(type14_file)) {
+  stop("Type 14 prefilter file does not exist at: ", type14_file)
+}
+if (file.info(type14_file)$size == 0) {
+  stop("Type 14 prefilter file is empty: ", type14_file,
+       "\nThe grep step may have failed. Try running it manually in Terminal.")
+}
+
+message("Type 14 file ready, size: ",
+        round(file.info(type14_file)$size / 1024^2, 1), " MB")
+
+#process in chunks
+chunk_size      <- 100000          # 100k lines per chunk
+commercial_codes <- c("C", "G") 
+
+# storage for incremental aggregation
+building_acc <- list()
+
+con <- file(type14_file, open = "r", encoding = "Latin1")
+
+repeat {
+  # read one chunk
+  lines <- readLines(con, n = chunk_size, encoding = "Latin1")
+  if (length(lines) == 0) break
+
+  # filter to Madrid municipio
+  lines <- lines[
+    substr(lines, 24, 25) == "28" &
+    substr(lines, 26, 28) == "900"
+  ]
+  if (length(lines) == 0) next
+
+  # parse only the fields needed
+  ref_catastral <- str_trim(substr(lines, 31, 44))
+  uso_destino   <- str_trim(substr(lines, 62, 64))
+  superficie_m2 <- as.numeric(str_trim(substr(lines, 86, 92))) / 100  # CAT stores surface with 2 implied decimals
+
+  # aggregate to building level
+  chunk_df <- tibble(
+    ref_catastral = ref_catastral,
+    is_commercial = uso_destino %in% commercial_codes,
+    superficie_m2 = superficie_m2
+  ) |>
+    filter(!is.na(superficie_m2)) |>
+    group_by(ref_catastral) |>
+    summarise(
+      total_m2      = sum(superficie_m2),
+      commercial_m2 = sum(superficie_m2[is_commercial]),
+      .groups       = "drop"
+    )
+
+  building_acc[[length(building_acc) + 1]] <- chunk_df
+
+  # show progress
+  message("Processed chunk ", length(building_acc),
+          " — ", format(length(building_acc) * chunk_size, big.mark=","),
+          " lines so far")
+
+  # at end free memory!
+  rm(lines, ref_catastral, uso_destino, superficie_m2, chunk_df)
+  gc(verbose = FALSE)
+}
+
+close(con)
+
+if (length(building_acc) == 0) {
+  stop("No type 14 records found for Madrid municipio (900). ",
+       "Check the file format and municipio code filter.")
+}
+
+message("Read ", length(building_acc), " chunks total")
+```
+
+Next, all the parsed CAT chunks are combined into `building_summary`, which is one row per `ref_catastral`.
+
+```{r combine-building-summary}
+# combine all chunks and re-aggregate 
+building_summary <- bind_rows(building_acc) |>
+  group_by(ref_catastral) |>
+  summarise(
+    total_m2      = sum(total_m2),
+    commercial_m2 = sum(commercial_m2),
+    .groups       = "drop"
+  ) |>
+  filter(total_m2 > 0)
+
+rm(building_acc); gc(verbose = FALSE)
+
+nrow(building_summary)
+summary(building_summary$total_m2)
+summary(building_summary$commercial_m2)
+```
+
+What is left is a resulting 124,000 rows in `building_summary`. The INSPIRE building geometry (`bu`) is loaded later in section 5.5.1.
+
+------------------------------------------------------------------------
+
+# 3. INITIAL ANALYSIS OF COMMERCIAL REGISTRY DATA {data-link="3. INITIAL ANALYSIS OF COMMERCIAL REGISTRY DATA"}
+
+A descriptive analysis is performed to better understand the data of retail premises before computing the target variable.
+
+## 3.1 Premises by Status
+
+```{r premises-status}
+locales |>
+  distinct(id_local, .keep_all = TRUE) |>
+  count(desc_situacion_local, sort = TRUE) |>
+  mutate(pct = n / sum(n))
+```
+
+Of the premises in the April 2024 commercial registry file, there are 66% open (abierto), 24% closed (cerrado), 2.3% removed from the registry (baja), 5.5% classified as residential use (uso vivienda), and 2.3% classified as having merged with a neighboring business (baja reunificación).
+
+The data is filtered to keep only open premises for analysis
+
+```{r open-premis-filter}
+locales_raw <- locales            
+locales     <- locales |> 
+  filter(desc_situacion_local == "Abierto")
+```
+
+## 3.2 Top Economic Sectors (CNAE level)
+
+```{r premise-sector-overview}
+locales |>
+  count(id_seccion, desc_seccion, sort = TRUE) |>
+  head(15)
+```
+
+```{r premise-sector-barchart}
+locales |>
+  filter(!is.na(id_seccion), id_seccion != "Z") |>
+  count(id_seccion, sort = TRUE) |>
+  head(12) |>
+  ggplot(aes(x = reorder(id_seccion, n), y = n)) +
+  geom_col(fill = "deepskyblue4", alpha = 0.8) +
+  coord_flip() +
+  labs(
+    title = "Common business sectors in Madrid",
+    subtitle = "By number of registered activities",
+    x = "CNAE Section", y = "Count"
+  ) +
+  theme_minimal()
+```
+
+These are the top sectors of open premises at the CNAE level. G, being general wholesale and retail trade. The more granular elements of this broader category are filtered to later activity categories for analysis when the target variable is constructed.
+
+A quick diagnostic of the premises classified as no CNAE category confirms that they make up random noise across districts and can be dropped.
+
+```{r no-CNAE-eval}
+# null-CNAE records
+locales_diag <- locales |>
+  mutate(is_null_origin = str_detect(toupper(desc_epigrafe),
+                                     "VALOR NULO EN ORIGEN"))
+total_n      <- nrow(locales_diag)
+null_n       <- sum(locales_diag$is_null_origin)
+null_pct     <- round(100 * null_n / total_n, 2)
+
+cat("VALOR NULO EN ORIGEN:", null_n, "of", total_n,
+    "establishments (", null_pct, "%)\n")
+
+# district distributions
+by_district <- locales_diag |>
+  mutate(cod_distrito = substr(id_seccion_censal_local, 1, 2)) |>
+  group_by(cod_distrito, desc_distrito_local) |>
+  summarise(
+    n_total  = n(),
+    n_null   = sum(is_null_origin),
+    pct_null = round(100 * n_null / n_total, 2),
+    .groups  = "drop"
+  ) |>
+  arrange(desc(pct_null))
+
+cat("\nNull share by district (sorted):\n")
+print(by_district, n = 21)
+```
+
+## 3.3 Top Specific Business Types
+
+```{r epigrafe-top}
+locales |>
+  count(desc_epigrafe, sort = TRUE) |>
+  head(20)
+```
+
+This examines the top 20 business types (epígrafes). Hairdressers, restaurants, and bars emerge as popular activities.
+
+## 3.4 Premises Distribution by Neighborhood
+
+While modeling will be done at the census tract level, a neighborhood level analysis allows for examining general trends across Madrid at a less granular scale.
+
+```{r premises-per-neighborhood}
+barrio_counts <- locales |>
+  distinct(id_local, .keep_all = TRUE) |>
+  filter(str_detect(desc_tipo_acceso_local,
+                    regex("puerta", ignore_case = TRUE))) |>
+  mutate(id_barrio_local = as.integer(id_barrio_local)) |>
+  count(id_barrio_local, desc_barrio_local, desc_distrito_local,
+        name = "n_premises")
+
+nrow(barrio_counts)
+summary(barrio_counts$n_premises)
+```
+
+There are 131 neighborhoods. The minimum number of premises in a neighborhoods is 19, and a maximum of 2,330. A histogram reveals the distribution of premise counts across neighborhoods.
+
+```{r premises-histogram-neighborhoods}
+premise_count_plot <- ggplot(barrio_counts, aes(x = n_premises)) +
+  geom_histogram(bins = 30, fill = "deepskyblue4", alpha = 0.7) +
+  labs(title = "Street-facing premises per neighborhood",
+       x = "Number of premises", y = "Number of neighborhoods") +
+  theme_minimal()
+print(premise_count_plot)
+```
+
+## 3.5 Sector Distribution Across Districts
+
+```{r hosteleria-by-district}
+hosteleria_share <- locales |>
+  filter(!is.na(id_seccion), id_seccion != "Z") |>
+  mutate(is_hosteleria = id_seccion == "I") |>
+  group_by(desc_distrito_local) |>
+  summarise(
+    total = n(),
+    hosteleria = sum(is_hosteleria),
+    pct_hosteleria = hosteleria / total,
+    .groups = "drop"
+  ) |>
+  arrange(desc(pct_hosteleria))
+
+hosteleria_share |>
+  ggplot(aes(x = reorder(desc_distrito_local, pct_hosteleria),
+             y = pct_hosteleria)) +
+  geom_col(fill = "darkred", alpha = 0.7) +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Districts with most hostelería",
+       x = NULL, y = "Share of activities in hostelería") +
+  theme_minimal()
+```
+
+The center has the highest share of hospitality premises.
+
+## 3.6 Section-Level Diagnostics
+
+```{r premises-section-dist}
+locales |>
+  count(id_distrito_local, id_seccion_censal_local) |>
+  summarise(
+    median_locales = median(n),
+    q25            = quantile(n, 0.25),
+    q75            = quantile(n, 0.75),
+    pct_under_10   = mean(n < 10),
+    n_secciones    = n()
+  )
+```
+
+The distribution of the number of premises per section, the level of analysis, reveals a median of 38 premises. There is almost 10% of census tracts with less than 10 premises.
+
+------------------------------------------------------------------------
+
+# 4. BUILD FINAL DATA SPINE {data-link="4. BUILD FINAL DATA SPINE"}
+
+The final dataset is one row per census tract. This code is written to assign each section to a row with their identification number, and to also include the tracts geographical area. It also handles a duplicate section (17099, a split polygon in Villaverde), by summing the area across the two parts. This is a documented issue from the original dataset.
+
+```{r build-spine}
+features_sec <- secciones |>
+  st_drop_geometry() |>
+  mutate(
+    cod_seccio   = sprintf("%05d", as.integer(COD_SECCIO)),
+    cod_distrito = sprintf("%02d", as.integer(COD_DIS)),
+    cod_barrio   = as.character(as.integer(COD_BAR))
+  ) |>
+  group_by(cod_seccio, cod_distrito, cod_barrio) |>
+  summarise(
+    nom_distrito = first(NOM_DIS),
+    nom_barrio   = first(NOM_BAR),
+    area_m2      = sum(Area),
+    .groups      = "drop"
+  )
+
+nrow(features_sec)                         
+sum(duplicated(features_sec$cod_seccio))   
+```
+
+Below, the spatial version is built, which adds each section's geometry for mapping.
+
+```{r build-spine-spatial}
+secciones_dedup <- secciones |>
+  mutate(cod_seccio = sprintf("%05d", as.integer(COD_SECCIO))) |>
+  group_by(cod_seccio) |>
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+nrow(secciones_dedup)
+```
+
+------------------------------------------------------------------------
+
+# 5. JOIN COVARIATES {data-link="5. JOIN COVARIATES"}
+
+This section works in phases to build and add each covariate to the previously built dataset spine. Included will be all of the original variables from the Gómez-Varo et al. Barcelona analysis, including a few additional as robustness checks.
+
+## 5.1 Renta (Section-level Income, 2023)
+
+This phases computes and joins the "renta" variable, which is defined as the average net household income in thousands of euros per year, in a given census tract. The code filters the data to the census tract level of the municipality of Madrid, from the last available year (2023).
+
+```{r prep-renta}
+renta_madrid <- renta_raw |>
+  filter(
+    !is.na(Secciones),
+    str_starts(Municipios, "28079"),
+    `Indicadores de renta media y mediana` == "Renta neta media por hogar",
+    Periodo == 2023
+  ) |>
+  mutate(
+    cusec_ine   = str_extract(Secciones, "^\\d{10}"),
+    cod_seccio  = substr(cusec_ine, 6, 10),
+    renta_hogar = as.numeric(na_if(Total, "."))
+  ) |>
+  select(cod_seccio, renta_hogar)
+
+nrow(renta_madrid)
+```
+
+The sections outnumber the feature spine. Diagnostics below to uncover the reason.
+
+First, it's confirmed there are no duplicates in the data
+
+```{r check-renta-dups-1}
+renta_madrid |> count(cod_seccio, sort = TRUE) |> filter(n > 1)
+```
+
+Differences reveal that renta has 51 sections not in the spine, while the the spine has 19 not captured in the renta.
+
+```{r check-renta-dups-2}
+spine_secs <- secciones$cod_seccio    
+renta_secs <- renta_madrid$cod_seccio      
+
+in_renta_only <- setdiff(renta_secs, spine_secs)  
+in_spine_only <- setdiff(spine_secs, renta_secs)   
+in_both       <- intersect(spine_secs, renta_secs)
+
+cat("Renta sections:", length(renta_secs),
+    "| Spine sections:", length(spine_secs), "\n")
+cat("In both:", length(in_both),
+    "| Renta-only:", length(in_renta_only),
+    "| Spine-only:", length(in_spine_only), "\n\n")
+```
+
+The renta only sections are scattered across districts.
+
+```{r check-renta-dups-3}
+tibble(cod_seccio = in_renta_only) |>
+  mutate(cod_distrito = substr(cod_seccio, 1, 2)) |>
+  count(cod_distrito, sort = TRUE)
+```
+
+The extra renta codes are also scattered, likely resulting from a general vintage drift.
+
+```{rcheck-renta-dups-4}
+sort(in_renta_only)
+```
+
+The section codes are examined, revealing no particular high number pattern.
+
+```{r check-renta-dups-5}
+tibble(cod_seccio = in_renta_only) |>
+  mutate(
+    distrito = substr(cod_seccio, 1, 2),
+    seccion  = as.integer(substr(cod_seccio, 3, 5))
+  ) |>
+  arrange(distrito, seccion)
+```
+
+The conclusion is that the 2023 income data and the section geometry derive from slightly different vintages, reflecting re-sectioning by INE between editions. As the analysis is keyed to the section geometry, unmatched income records are not joined, and the 19 sections without income are joined with renta as NA.
+
+```{r join-renta}
+features_sec <- features_sec |>
+  left_join(renta_madrid, by = "cod_seccio")
+
+sum(is.na(features_sec$renta_hogar))
+summary(features_sec$renta_hogar)
+```
+
+The code reveals the 19 sections from the spine with NA values for renta.
+
+## 5.2 IVU District and Neighborhood Descriptors (2024)
+
+The previously loaded urban vulnerability index is joined. The data is filtered for the year of 2024 and renamed. As robustness checks, some variables recorded at the neighborhood level are also added, including abstention rate and average residential property value.
+
+```{r prep-ivu}
+LATEST_YEAR <- 2024
+
+ivu_distrito_recent <- ivu_distrito |>
+  filter(fecha_datos == LATEST_YEAR) |>
+  transmute(
+    cod_distrito       = sprintf("%02d", as.integer(codigo_distrito)),
+    ivu_agregado       = indice_de_vulnerabilidad_territorial_agregado,
+    ivu_bienestar      = indice_de_vulnerabilidad_bienestar_social_e_igualdad,
+    ivu_medio_ambiente = indice_de_vulnerabilidad_medio_ambiente_urbano_y_movilidad,
+    ivu_educacion      = indice_de_vulnerabilidad_educacion_y_cultura,
+    ivu_economia       = indice_de_vulnerabilidad_economia_y_empleo,
+    ivu_salud          = indice_de_vulnerabilidad_salud
+  )
+
+ivu_barrio_recent <- ivu_barrio |>
+  filter(fecha_datos == LATEST_YEAR) |>
+  transmute(
+    cod_barrio               = as.character(as.integer(codigo_barrio)),
+    valor_catastral_vivienda = valor_catastral_medio_vivienda_residencial,
+    pct_abstencion           = tasa_de_abstencion_electoral
+  )
+
+nrow(ivu_distrito_recent)
+nrow(ivu_barrio_recent)
+```
+
+The data is available for 21 districts and 131 neighborhoods.
+
+```{r join-ivu}
+features_sec <- features_sec |>
+  left_join(ivu_distrito_recent, by = "cod_distrito") |>
+  left_join(ivu_barrio_recent,   by = "cod_barrio")
+
+sum(is.na(features_sec$ivu_agregado))
+sum(is.na(features_sec$valor_catastral_vivienda))
+```
+
+After being joined to the spine, there are no missing values. The district level variable follows form Barcelona analysis which also uses a vulnerability index of a larger scope.
+
+## 5.3 Demographics (section-level, 2025)
+
+The first calculated sociodemographic variable is `densidad`, defined as inhabitants per hectare. This is an important distinction from km². Therefore, the conversion factor is 10,000. The code first reshapes the demographics shapefile attributes, again deduplicating section 17099. Then, the demographics are joined to the principal data set and total population in computed.
+
+```{r prep-demo}
+demo_sec_attrs <- demo_sec |>
+  st_drop_geometry() |>
+  mutate(cod_seccio = sprintf("%05d", as.integer(COD_SEC))) |>
+  group_by(cod_seccio) |>
+  summarise(
+    densidad_pob_ha  = first(Densidad),   # original (per hectare)
+    densidad_pob     = first(Densidad) * 100, # per km-squared
+    edad_promedio    = first(Edad_Prome),
+    pct_juventud     = first(Proporcion),
+    pct_envej        = first(Proporci_1),
+    indice_dep       = first(Indice_dep),
+    pct_extranjero   = first(Proporci_3),
+    pct_nacido_fuera = first(Proporci_4),
+    .groups = "drop"
+  )
+
+nrow(demo_sec_attrs)
+```
+
+```{r join-demo}
+features_sec <- features_sec |>
+  left_join(demo_sec_attrs, by = "cod_seccio") |>
+  mutate(
+    poblacion_total = densidad_pob * (area_m2 / 1e6) # km version
+  )
+
+sum(is.na(features_sec$densidad_pob))
+```
+
+The same 19 Na's are present as for the income data. As a robustness check, the working-age share is compared with youth and senor share for consistency.
+
+```{r demo-sanity}
+features_sec |>
+  mutate(implicit_working_age = 100 - pct_juventud - pct_envej) |>
+  select(cod_seccio, pct_juventud, pct_envej, implicit_working_age) |>
+  summary()
+```
+
+While these variables are not included in the original Barcelona analysis, they will be included in the Madrid data. set as potential descriptive variable for analysis, particularly in clustering.
+
+## 5.4 Tourism (INE Nov 2024 viviendas turísticas)
+
+This code takes the previous data from Madrid, November 2024, and deduplicates split sections. The key variable derived will be the percentage of tourist accommodation, as a share of total housing. As robustness checks, the total number of housing units and the number of touristic plazas is also included.
+
+```{r prep-tourism}
+tur_madrid <- tur_raw |>
+  filter(
+    Nivel == "Secciones",
+    str_starts(CUSEC, "28079")
+  ) |>
+  transmute(
+    cod_seccio        = substr(CUSEC, 6, 10),
+    n_viviendas_tur   = `vivienda turistica`,
+    n_plazas_tur      = plazas,
+    pct_viviendas_tur = `Porcentaje vivienda turistica`
+  ) |>
+  group_by(cod_seccio) |>
+  summarise(
+    n_viviendas_tur   = sum(n_viviendas_tur, na.rm = TRUE),
+    n_plazas_tur      = sum(n_plazas_tur, na.rm = TRUE),
+    pct_viviendas_tur = first(pct_viviendas_tur),
+    .groups = "drop"
+  )
+
+nrow(tur_madrid)
+nrow(features_sec)
+sum(tur_madrid$cod_seccio %in% features_sec$cod_seccio)
+summary(tur_madrid$pct_viviendas_tur)
+```
+
+After manual evaluation of the data set, it is found that the missing 34 NA values are suppressed by INE for "statistical confidentiality". On top of that, 11 sections could not be matched by section. While this confidentially raises question for imputation, they will instead be dropped from the data as the differences for their confidentially likely leads to them having statistically different numbers than other, otherwise similar, census tracts. The resulting loss represents less about 2% of census sections.
+
+```{r join-tourism}
+features_sec <- features_sec |>
+  left_join(tur_madrid, by = "cod_seccio")
+
+sum(is.na(features_sec$pct_viviendas_tur))
+summary(features_sec$pct_viviendas_tur)
+```
+
+The following code examines the top districts by tourist accommodation share.
+
+```{r tourism-check}
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    median_pct  = median(pct_viviendas_tur, na.rm = TRUE),
+    mean_pct    = mean(pct_viviendas_tur, na.rm = TRUE),
+    max_pct     = max(pct_viviendas_tur, na.rm = TRUE),
+    n_secciones = n()
+  ) |>
+  arrange(desc(mean_pct)) |>
+  head(10)
+```
+
+As expected, the center has much higher tourism rates than other Madrid districts.
+
+## 5.5 Commercial ratio from CAT cadastre
+
+NOTE: Claude code assisted in writing this spatial join, due to inexperience of the author working with this data type. Comments are added in code blocks to help with understanding.
+
+Gómez-Varo et al. defines "commercial ratio" as "the proportion of commercial built surface within total built surface" (p. 287). For the purpose of the recreation, CAT type 14 records (Construcción) provide per-unit `superficie_m2` and the use code as `uso_destino`. This allows for the within-building disaggregation needed that was not provided by the INSPIRE data, which only presents the building-dominant-use classification. As previously stated, the CAT use codes classified as "commercial" are...
+
+- `C` : Comercial (retail)
+- `G` : Hostelería (bars, restaurants, hotels)
+
+This classification actively excludes: V (residential), A (warehouse), I (industrial), Y (sanidad), E (cultural/educational), R (religious), K (deportivo), T (espectáculos), O (oficinas).
+
+The `building_summary` object already exists as it was constructed in section 2.8 by chunked parsing of the CAT file. In this section, the geometry (from INSPIRE) is added and aggregated to the section level.
+
+### 5.5.1 Load INSPIRE Building Geometry
+
+INSPIRE's Buildings GML provides the building footprint to spatially join to sections. They share the 14-character cadastral reference (`ref_catastral` in CAT, `reference` in INSPIRE).
+
+First, the INSPIRE Buildings GML is loaded.
+
+```{r load-inspire-bu}
+bu <- st_read(
+  here("DATA", "catastro", "A.ES.SDGC.BU.28900.building.gml"),
+  layer = "Building",
+  quiet = TRUE
+) |>
+  st_transform(25830)
+
+nrow(bu)
+names(bu)
+```
+
+### 5.5.2 Spatial Join to Sections via INSPIRE Geometries
+
+The CAT building summary is joined to the INSPIRE geometry. Then, the data is spatially join to sections and aggregated.
+
+```{r commercial-per-seccion}
+# join CAT building summary to INSPIRE geometry
+bu_with_commercial <- bu |>
+  select(reference) |>
+  left_join(building_summary, by = c("reference" = "ref_catastral")) |>
+  filter(!is.na(total_m2))
+
+nrow(bu_with_commercial)   #buildings that matched a CAT entry
+
+# spatial join: filtering buildings by section
+bu_in_sec <- st_join(
+  bu_with_commercial,
+  secciones_dedup[, "cod_seccio"],
+  join = st_within
+) |>
+  st_drop_geometry() |>
+  filter(!is.na(cod_seccio))
+```
+
+The object is freed from memory, and the calculations are aggregated by section.
+
+```{r cr-aggregate}
+# free the large geometry object
+rm(bu, bu_with_commercial); gc(verbose = FALSE)
+
+# aggregate to sección
+commercial_ratio_sec <- bu_in_sec |>
+  group_by(cod_seccio) |>
+  summarise(
+    total_built_m2      = sum(total_m2, na.rm = TRUE),
+    commercial_built_m2 = sum(commercial_m2, na.rm = TRUE),
+    commercial_ratio    = commercial_built_m2 / total_built_m2 * 100,
+    .groups             = "drop"
+  )
+
+nrow(commercial_ratio_sec)
+```
+
+There are 2,459 sections with a commercial ratio percentage.
+
+### 5.5.3 Join commercial ratio onto features_sec
+
+Finally, `commercial_ratio` is joined onto `features_sec`.
+
+```{r join-commercial-ratio}
+features_sec <- features_sec |>
+  left_join(
+    commercial_ratio_sec |>
+      select(cod_seccio, commercial_ratio, total_built_m2, commercial_built_m2),
+    by = "cod_seccio"
+  )
+
+sum(is.na(features_sec$commercial_ratio))
+summary(features_sec$commercial_ratio)
+```
+
+The maximum is 46%, with a median of only 5.7%. There are only 2 observed NA values.
+
+### 5.5.4 Validity Check
+
+Here, a quick check is included to see which districts have the higher commercial percentage.
+
+```{r commercial-ratio-validity}
+# distrito ranking 
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    mean_commercial   = mean(commercial_ratio, na.rm = TRUE),
+    median_commercial = median(commercial_ratio, na.rm = TRUE),
+    n_secciones       = n()
+  ) |>
+  arrange(desc(mean_commercial)) |>
+  head(21)
+
+# top secciones
+features_sec |>
+  filter(!is.na(commercial_ratio)) |>
+  arrange(desc(commercial_ratio)) |>
+  select(cod_seccio, nom_distrito, nom_barrio, commercial_ratio) |>
+  head(10)
+```
+
+While it might be expected that the center sections show the highest commercial ratio, the newer developed periphery demonstrated higher commercial ratios. This could indicate that our model may not find high diversity in these sections associated with higher commercial ratios.
+
+## 5.6 Accessibility Index
+
+The accessibility index used in the original Gómez-Varo et al. 2024 paper was a index the author created in a previous paper titled "Jane Jacobs reloaded: A contemporary operationalization of urban vitality in a district in Barcelona" (2022). The original index is comprised of six indicators, including the measurement TPDIST (weighted distance to public transport with MODE hierarchy), and five other pedestrian accessibility indicators including street slope, the presence of street lighting, distance to the nearest pedestrian crossing, the presence of sidewalks, and the presence of 30 km/h areas (Gómez-Varo et al., 2022, p. 5).
+
+Due to limited data availability related to pedestrian accessibility indicators, this research will substitute only the TPDIST element as a proxy for the complete accessibility index used in the Gómez-Varo et al. Barcelona analysis. Here we copy the Barcelona analysis' weighting system in the Madrid context as...
+
+- 40% interurban rail (Cercanías)
+
+- 30% Metro
+
+- 20% Local bus (EMT)
+
+- 10% Bike-share (BiciMAD)
+
+The code computes the average distance from each local or facility in a given section, with weights, then uses the inversion of the sign so that closer corresponded with a better accessibility score.
+
+The datasets for each transportation mode come from the Madrid City Council Open Data Portal.
+
+### 5.6.1 Helper Functions
+
+NOTE: Claude helped with the construction of the following helper functions to concert each transport stop into a projected sf object filtered to the Madrid area, and join each transportation mode to the main dataset...
+
+- `prepare_stops()` : converts the latitude and longitude coordinates data frame into a projected sf in EPSG:25830 (matches sections CRS)
+- `nearest_dist()` : for each point in `points_sf`, computes the distance to its nearest feature in `target_sf`
+
+These both help with the speed and efficiency of the pipeline.
+
+```{r access-helper-funx}
+# Convert lat/lon stops dataframe to projected sf
+prepare_stops <- function(stops_df, mode_name) {
+  stops_df |>
+    filter(!is.na(stop_lat), !is.na(stop_lon)) |>
+    st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326) |>
+    st_transform(25830) |>
+    mutate(mode = mode_name)
+}
+
+# For each point, compute distance to its nearest feature in target_sf
+nearest_dist <- function(points_sf, target_sf) {
+  nearest_idx  <- st_nearest_feature(points_sf, target_sf)
+  dist_matrix  <- st_distance(points_sf, target_sf[nearest_idx, ],
+                              by_element = TRUE)
+  as.numeric(dist_matrix)
+}
+```
+
+### 5.6.2 Loading Public Transport Data
+
+Here, the GTFS feeds for Cercanías, Metro, EMT bus are loaded. Then, each is converted into a projected CRS.
+
+```{r load-trans-data}
+transit_dir <- here("DATA", "transit")
+
+metro_stops <- read_csv(
+  unz(file.path(transit_dir, "google_transit_Metro.zip"), "stops.txt"),
+  show_col_types = FALSE
+)
+cerc_stops <- read_csv(
+  unz(file.path(transit_dir, "google_transit_cercanias.zip"), "stops.txt"),
+  show_col_types = FALSE
+)
+emt_stops <- read_csv(
+  unz(file.path(transit_dir, "google_transit_EMT.zip"), "stops.txt"),
+  show_col_types = FALSE
+)
+
+nrow(metro_stops); nrow(cerc_stops); nrow(emt_stops)
+```
+
+```{r projected-crs}
+metro_sf <- prepare_stops(metro_stops, "metro")
+cerc_sf  <- prepare_stops(cerc_stops,  "cercanias")
+emt_sf   <- prepare_stops(emt_stops,   "emt")
+```
+
+### 5.6.3 Loading BiciMAD Data
+
+Here, the BiciMAD bike-share station CSV is loaded separately. It's important to parse PosicionSTR (the "lon/lat" format) into numeric columns for analysis. "Sanity bounds" for Madrid are also defined to ensure the data is clean.
+
+```{r bici-raw}
+bici_raw <- read_delim(
+  file.path(transit_dir, "bikestationbicimad_csv.csv"),
+  delim          = ";",
+  show_col_types = FALSE
+)
+
+# parse into numeric columns
+bici_clean <- bici_raw |>
+  filter(!is.na(PosicionSTR), PosicionSTR != "") |>
+  mutate(
+    coords      = str_split(PosicionSTR, " ", simplify = TRUE),
+    stop_lon    = as.numeric(coords[, 1]),
+    stop_lat    = as.numeric(coords[, 2])
+  ) |>
+  select(-coords) |>
+  filter(
+    !is.na(stop_lat), !is.na(stop_lon),
+    stop_lat > 40, stop_lat < 41,        #mad. bounds
+    stop_lon > -4, stop_lon < -3
+  )
+
+nrow(bici_clean)
+summary(bici_clean$stop_lat)
+summary(bici_clean$stop_lon)
+```
+
+Finally, the SF object is built and BiciMAD stations are converted to a projected sf object.
+
+```{r sf-bici-object}
+bici_sf <- bici_clean |>
+  prepare_stops("bicimad")
+
+nrow(bici_sf)
+```
+
+### 5.6.4 Build Grid and Compute Distances from Each Cell
+
+Here, the calculation from Gómez-Varo et al. (2022 & 2024) is followed, as inspired by the Jane Jacobs suggestion that the appropriate scale for the detection and understanding of urban vitality was the street-level perspective (2022, p. 5). The accessibility is measured at a fine spatial grid resolution, and aggregated to section by mean. This will produce a uniform-sampled accessibility surface across Madrid. It avoids both the limitations of centroid-only measurement (one observation per section) and the compression artifacts of activity-weighted measurement (where centrally-clustered activities collapse to similar values).
+
+The code follows these steps...
+
+- Builds a 100×100m grid covering all Madrid census tracts, following previous JANE Index research (Delclos-Alió & Miralles-Guasch, 2018). Gómez-Varo used as 50 x 50 grid approach, but due to Madrid's largest geographical size and limited computational power, this project will proceed with 100m x 100m. This leaves around 60k cells.
+- Takes each cell's centroid as a sample point
+- Computes the distance from each cell centroid to nearest stop of each transit mode
+- Aggregates cell-level distances to section by mean
+
+First, the grid is built. Then, centroids are joined to sections, and only those cells whose centroid falls within Madrid are kept. To avoid NA's for a few very small central sections which contain no grid-cell centroid, they are recovered with a point-on-surface sample, which is guaranteed to lie inside the polygon of the section. Each point carries its own cod_seccio, so every downstream aggregation includes it. This substitution recovers central tracts that complete-case deletion would have removed.
+
+NOTE: this fix for smaller census tracts written with Claude code, after noticing that 11 NA values for accessibility were being created with the grid strategy.
+
+```{r build-madrid-grid}
+
+madrid_extent <- st_bbox(secciones_dedup)
+
+# 100m grid
+grid_sfc <- st_make_grid(
+  secciones_dedup,
+  cellsize = 100,
+  square   = TRUE
+)
+grid <- st_sf(grid_id = seq_along(grid_sfc), geometry = grid_sfc)
+
+# cell centroids thay are inside a section
+grid_centroids <- st_centroid(grid) |>
+  st_join(secciones_dedup[, "cod_seccio"], join = st_within) |>
+  filter(!is.na(cod_seccio))
+
+# fallback! (for small polygons that make NA's) 
+covered_secs <- unique(grid_centroids$cod_seccio)
+missing_secs  <- secciones_dedup |>
+  filter(!cod_seccio %in% covered_secs)
+
+cat("Sections with no grid centroid (recovered via point-on-surface):",
+    nrow(missing_secs), "\n")
+
+if (nrow(missing_secs) > 0) {
+  missing_pts <- st_sf(
+    grid_id    = NA_integer_,
+    cod_seccio = missing_secs$cod_seccio,
+    geometry   = st_point_on_surface(st_geometry(missing_secs))
+  )
+  missing_pts    <- missing_pts[, names(grid_centroids)] # align columns
+  grid_centroids <- bind_rows(grid_centroids, missing_pts) # same pattern as parks_all
+}
+
+nrow(grid_centroids)
+```
+
+Next, the distance from each grid cell centroid to the nearest stop of each mode is calculated reusing the previously defined nearest_dist helper function.
+
+```{r grid-dist}
+grid_centroids <- grid_centroids |>
+  mutate(
+    dist_metro = nearest_dist(grid_centroids, metro_sf),
+    dist_cerc  = nearest_dist(grid_centroids, cerc_sf),
+    dist_emt   = nearest_dist(grid_centroids, emt_sf),
+    dist_bici  = nearest_dist(grid_centroids, bici_sf)
+  )
+
+# per-cell distances
+summary(grid_centroids$dist_metro)
+summary(grid_centroids$dist_cerc)
+summary(grid_centroids$dist_emt)
+summary(grid_centroids$dist_bici)
+```
+
+Next, grid cell distances are aggregated up to section level by simple mean. This is reflective of the Gómez-Varo et al. "Spatial Join (mean)" operation in ArcGIS terminology.
+
+```{r ag-grid-to-seccion}
+accessibility_df <- grid_centroids |>
+  st_drop_geometry() |>
+  group_by(cod_seccio) |>
+  summarise(
+    n_grid_cells = n(),
+    dist_metro   = mean(dist_metro),
+    dist_cerc    = mean(dist_cerc),
+    dist_emt     = mean(dist_emt),
+    dist_bici    = mean(dist_bici),
+    .groups      = "drop"
+  )
+
+nrow(accessibility_df)
+summary(accessibility_df$n_grid_cells)
+```
+
+The `n_grid_cells` column shows how many grid cells contributed to each sections average. Larger sections (peripheral) get more cells while smaller sections (central) get fewer. The mean is not weighted by activity, so dense and sparse areas contribute equally per unit of land.
+
+### 5.6.5 Weighted Distance
+
+Now, weights are applied to z-scored distances, then signs are inverted so higher signifies better access. This will be built on top of `accessibility_df`.
+
+```{r dist-weights}
+z <- function(x) scale(x)[, 1]
+
+accessibility_df <- accessibility_df |>
+  mutate(
+    # z-scored distances inverted
+    z_metro = -z(dist_metro),
+    z_cerc  = -z(dist_cerc),
+    z_emt   = -z(dist_emt),
+    z_bici  = -z(dist_bici),
+    # weighted composite 
+    accessibility = 0.40 * z_cerc +
+                    0.30 * z_metro +
+                    0.20 * z_emt +
+                    0.10 * z_bici
+  )
+
+summary(accessibility_df$accessibility)
+```
+
+### 5.6.6 Joining to Features
+
+The accessibility composite and sub-component distances are joined onto features_sec.
+
+```{r join-access}
+features_sec <- features_sec |>
+  left_join(
+    accessibility_df |>
+      select(cod_seccio, dist_metro, dist_cerc, dist_emt, dist_bici, accessibility),
+    by = "cod_seccio"
+  )
+
+sum(is.na(features_sec$accessibility))
+summary(features_sec$accessibility)
+
+# check
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    mean_access     = mean(accessibility, na.rm = TRUE),
+    median_dist_metro = median(dist_metro, na.rm = TRUE),
+    n_secciones     = n()
+  ) |>
+  arrange(desc(mean_access)) |>
+  head(10)
+```
+
+The 10 sections with the worst accessibility are examined as a robustness check.
+
+```{r 10-worst-access}
+features_sec |>
+  filter(!is.na(accessibility)) |>
+  arrange(accessibility) |>
+  select(cod_seccio, nom_distrito, nom_barrio, accessibility,
+         dist_cerc, dist_metro, dist_emt, dist_bici) |>
+  head(10)
+```
+
+The least accessibility areas:
+
+- El Prado: the royal forest, north, mostly underdeveloped natural space (no Metro, one Cercanías)
+
+## 5.7 Contact Opportunity
+
+Gómez-Varo et al. (2022) define their contact opportunity with five indicators of what vibrant urban environments demand. These include: intersection density ("INTERSEC"), distance from meeting points ("PPDIST"), the presence of street benches ("BENCHES"), distance to public WiFi-hotspots ("WFDIST"), and betweeness ("BTW") (Gómez et al., 2022, p. 4). Due to data limitations, this Madrid specific extension will only use the elements of benches, street intersection density, and distance to parks and plazas.
+
+### 5.7.1 Benches
+
+The Madrid municipal benches dataset is loaded form the city council's open data portal, from 2024.
+
+```{r load-benches}
+bancos_raw <- read_delim(
+  here("DATA", "contact opportunity", "bancos_2024.csv"),
+  delim          = ";",
+  locale         = locale(encoding = "Latin1", decimal_mark = "."),
+  show_col_types = FALSE
+)
+
+# check
+nrow(bancos_raw)
+glimpse(bancos_raw)
+
+bancos_raw |> count(ESTADO, sort = TRUE)
+bancos_raw |> count(DESC_CLASIFICACION, sort = TRUE) |> head(20)
+
+summary(bancos_raw$LATITUD)
+summary(bancos_raw$LONGITUD)
+
+```
+
+There are 76k benches in the data.
+
+### 5.7.2 Bench Density per Section
+
+The benches are converted to sf objects using the already-projected ETRS89 coordinates, and then spatially joined to their section. Finally, bench count and density are aggregated per section.
+
+```{r bench-spatial-join}
+# sf object 
+bancos_sf <- bancos_raw |>
+  filter(!is.na(COORD_GIS_X), !is.na(COORD_GIS_Y)) |>
+  st_as_sf(coords = c("COORD_GIS_X", "COORD_GIS_Y"), crs = 25830)
+
+nrow(bancos_sf)
+
+# spatial join
+benches_in_sec <- st_join(
+  bancos_sf |> select(ID),
+  secciones_dedup[, "cod_seccio"],
+  join = st_within
+) |>
+  st_drop_geometry() |>
+  filter(!is.na(cod_seccio))
+
+# aggregate
+benches_per_sec <- benches_in_sec |>
+  count(cod_seccio, name = "n_benches") |>
+  left_join(
+    features_sec |> select(cod_seccio, area_m2),
+    by = "cod_seccio"
+  ) |>
+  mutate(
+    bench_density = n_benches / (area_m2 / 1e6)  # benches per km-squared
+  ) |>
+  select(cod_seccio, n_benches, bench_density)
+
+summary(benches_per_sec$n_benches)
+summary(benches_per_sec$bench_density)
+nrow(benches_per_sec)
+```
+
+### 5.7.3 Join to Features
+
+Bench density is joined to features_sec. Sections with no benches get assigned 0.
+
+```{r join-benches}
+features_sec <- features_sec |>
+  left_join(benches_per_sec, by = "cod_seccio") |>
+  mutate(
+    n_benches     = replace_na(n_benches, 0),
+    bench_density = replace_na(bench_density, 0)
+  )
+
+sum(is.na(features_sec$bench_density))
+summary(features_sec$bench_density)
+```
+
+Descriptive analysis to check the district rankings by mean bench density.
+
+```{r desc-bench-stats}
+summary(benches_per_sec$bench_density)
+
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    mean_density   = mean(bench_density, na.rm = TRUE),
+    median_density = median(bench_density, na.rm = TRUE),
+    total_benches  = sum(n_benches, na.rm = TRUE),
+    n_secciones    = n()
+  ) |>
+  arrange(desc(mean_density)) |>
+  head(10)
+
+# top 10 sections
+features_sec |>
+  arrange(desc(bench_density)) |>
+  select(cod_seccio, nom_distrito, nom_barrio, n_benches, area_m2, bench_density) |>
+  head(10)
+```
+
+### 5.7.4 Parks and Plazas
+
+Open Street Map (OSM) is used to find the parks and plazas which qualify as small meeting points.
+
+The query works as follows...
+
+- OpenStreetMap is used to find parks and plazas. The query covers leisure parks/gardens/playgrounds, plazas, recreation areas, forest land use, and protected areas.
+- After fetching, the outputs are filter to named features ≥100m². This is to drop sub-features which are too small that may be listed.
+
+Results are cached to `outputs/parks_osm.rds` so that subsequent runs skip the OSM query.
+
+```{r parks-and-plaza}
+
+parks_cache <- here("outputs", "parks_osm.rds")
+
+if (file.exists(parks_cache)) {
+  message("Loading cached parks data...")
+  parks_all <- readRDS(parks_cache)
+} else {
+  message("Querying OSM for parks (this will take 2-5 minutes)...")
+  
+  sec_bbox <- secciones_dedup |>
+    st_transform(4326) |>
+    st_bbox()
+  
+  sec_bbox_vec <- c(sec_bbox["xmin"], sec_bbox["ymin"],
+                    sec_bbox["xmax"], sec_bbox["ymax"])
+  
+  parks_query <- opq(bbox = sec_bbox_vec, timeout = 600) |>
+    add_osm_features(features = c(
+      "\"leisure\"=\"park\"",
+      "\"leisure\"=\"garden\"",
+      "\"leisure\"=\"playground\"",
+      "\"place\"=\"square\"",
+      "\"landuse\"=\"recreation_ground\"",
+      "\"landuse\"=\"forest\"",
+      "\"boundary\"=\"protected_area\"",
+      "\"boundary\"=\"national_park\""
+    ))
+  
+  parks_osm <- osmdata_sf(parks_query)
+  
+  parks_polys  <- parks_osm$osm_polygons
+  parks_mpolys <- parks_osm$osm_multipolygons
+  
+  parks_all <- bind_rows(
+    parks_polys |>
+      st_transform(25830) |>
+      mutate(area_m2 = as.numeric(st_area(geometry))) |>
+      filter(!is.na(name), area_m2 >= 100) |>
+      select(osm_id, name, area_m2),
+    parks_mpolys |>
+      st_transform(25830) |>
+      mutate(area_m2 = as.numeric(st_area(geometry))) |>
+      filter(!is.na(name), area_m2 >= 100) |>
+      select(osm_id, name, area_m2)
+  ) |>
+    filter(!st_is_empty(geometry))
+  
+  saveRDS(parks_all, parks_cache)
+}
+
+nrow(parks_all)
+```
+
+There are 1,450 parks and plazas in the data.
+
+The following code employs the same grid approach from the accessibility index calculation.
+
+```{r grid-parks-plazas}
+# dist. - from each grid cell to nearest park polygon edge
+grid_centroids$dist_park <- {
+  nearest_idx <- st_nearest_feature(grid_centroids, parks_all)
+  st_distance(grid_centroids, parks_all[nearest_idx, ],
+              by_element = TRUE) |>
+    as.numeric()
+}
+
+# aggregate to section by mean
+ppdist_df <- grid_centroids |>
+  st_drop_geometry() |>
+  group_by(cod_seccio) |>
+  summarise(
+    dist_park = mean(dist_park),
+    .groups   = "drop"
+  )
+
+summary(ppdist_df$dist_park)
+nrow(ppdist_df)
+```
+
+PPDIST is joined onto features_sec.
+
+```{r join-ppdist}
+features_sec <- features_sec |>
+  select(-any_of("dist_park")) |>
+  left_join(ppdist_df, by = "cod_seccio")
+
+summary(features_sec$dist_park)
+
+# top-10 farthest
+features_sec |>
+  arrange(desc(dist_park)) |>
+  select(cod_seccio, nom_distrito, nom_barrio, dist_park) |>
+  head(10)
+```
+
+### 5.7.5 Street Intersection Density
+
+Now, the intersection density calculation. OSM is queried for walk-able streets, excluding motorways, highways, etc., and cached to RDS to avoid re-querying.
+
+NOTE: The cache code was written with Claude
+
+```{r streets-osm-cached}
+streets_cache <- here("outputs", "streets_osm.rds")
+
+if (file.exists(streets_cache)) {
+  message("Loading cached streets data...")
+  streets_lines <- readRDS(streets_cache)
+} else {
+  message("Querying OSM for streets (this will take 5-15 minutes)...")
+  
+  # reuse the bbox from PPDIST
+  sec_bbox <- secciones_dedup |>
+    st_transform(4326) |>
+    st_bbox()
+  
+  sec_bbox_vec <- c(sec_bbox["xmin"], sec_bbox["ymin"],
+                    sec_bbox["xmax"], sec_bbox["ymax"])
+  
+  # walkable street network:
+  streets_query <- opq(bbox = sec_bbox_vec, timeout = 900) |>
+    add_osm_feature(
+      key = "highway",
+      value = c("primary", "secondary", "tertiary", "residential",
+                "living_street", "pedestrian", "unclassified",
+                "primary_link", "secondary_link", "tertiary_link")
+    )
+  
+  streets_osm  <- osmdata_sf(streets_query)
+  streets_lines <- streets_osm$osm_lines
+  
+  saveRDS(streets_lines, streets_cache)
+}
+
+nrow(streets_lines)
+```
+
+A graph is built from the street segments. This helps to identify all of the unique nodes, which in this case, are the street intersections. This is then converted to an sf network, which treats line endpoints/intersections of street as nodes. Degree centrality is then computed, which reveals how many streets join at each node. Then, we will filter to intersections (2 or more streets converging).
+
+```{r street-network}
+# graph from the street segments
+streets_proj <- streets_lines |>
+  st_transform(25830) |>
+  select(osm_id, highway)
+
+# convert to network
+madrid_net <- as_sfnetwork(streets_proj, directed = FALSE)
+
+# compute degree centrality 
+madrid_net <- madrid_net |>
+  activate("nodes") |>
+  mutate(degree = centrality_degree())
+
+# filter to intersections 
+intersections <- madrid_net |>
+  activate("nodes") |>
+  filter(degree >= 2) |>
+  st_as_sf()
+
+nrow(intersections)
+```
+
+Then, a spatial join is employed (assigning each intersection to it's section), and aggregated to each section.
+
+```{r street-network-section-agg}
+# spatial join
+intersec_in_sec <- st_join(
+  intersections |> select(degree),
+  secciones_dedup[, "cod_seccio"],
+  join = st_within
+) |>
+  st_drop_geometry() |>
+  filter(!is.na(cod_seccio))
+
+# aggregate to section
+intersec_per_sec <- intersec_in_sec |>
+  count(cod_seccio, name = "n_intersections") |>
+  left_join(features_sec |> select(cod_seccio, area_m2), by = "cod_seccio") |>
+  mutate(intersec_density = n_intersections / (area_m2 / 1e6))  # per km²
+
+summary(intersec_per_sec$intersec_density)
+nrow(intersec_per_sec)
+
+# free the network
+rm(madrid_net, streets_proj); gc(verbose = FALSE)
+```
+
+This is joined to `features_sec`.
+
+```{r join-street-intersections}
+features_sec <- features_sec |>
+  left_join(
+    intersec_per_sec |> select(cod_seccio, n_intersections, intersec_density),
+    by = "cod_seccio"
+  ) |>
+  mutate(
+    n_intersections  = replace_na(n_intersections, 0),
+    intersec_density = replace_na(intersec_density, 0)
+  )
+
+sum(is.na(features_sec$intersec_density))
+summary(features_sec$intersec_density)
+```
+
+A descriptive analysis of district rankings by the density of intersections.
+
+```{r desc-street-dens}
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    mean_density   = mean(intersec_density, na.rm = TRUE),
+    median_density = median(intersec_density, na.rm = TRUE),
+    n_secciones    = n()
+  ) |>
+  arrange(desc(mean_density)) |>
+  head(10)
+
+# top 10 sections
+features_sec |>
+  arrange(desc(intersec_density)) |>
+  select(cod_seccio, nom_distrito, nom_barrio, n_intersections, intersec_density) |>
+  head(10)
+```
+
+### 5.7.6 Contact Opportunity Composite
+
+Next, the composite contact opportunity index is constructed. The original contact opportunity calculation is defined as "...the largest weight is attributed to the structural elements of built environment, that is, to the presence of intersections (3/10) and betweenness (3/10), followed by the presence of pocket parks (2/10), and lastly micro elements of urban space, such as benches (1,5/10) and presence of Wi-Fi hotspot (0,5/10)" (Gómez-Varo et al., 2022, p. 6). All elements are z-scored. Due to the use of only specific elements, the weights become...
+
+- 46% INTERSEC
+- 31% PPDIST inverted (closer to a park indicates a higher score)
+- 23% BENCHES
+
+After calculation the aggregate index is joined to features_sec.
+
+```{r join-contact-opportunity}
+z <- function(x) scale(x)[, 1]
+
+contact_df <- features_sec |>
+  select(cod_seccio, intersec_density, dist_park, bench_density) |>
+  mutate(
+    z_intersec  =  z(intersec_density),
+    z_ppdist    = -z(dist_park),       # invert
+    z_benches   =  z(bench_density),
+    contact_opportunity = 0.46 * z_intersec +
+                          0.31 * z_ppdist +
+                          0.23 * z_benches
+  ) |>
+  select(cod_seccio, contact_opportunity)
+
+features_sec <- features_sec |>
+  left_join(contact_df, by = "cod_seccio")
+
+summary(features_sec$contact_opportunity)
+sum(is.na(features_sec$contact_opportunity))
+```
+
+Descriptive Analysis of district by contact opportunity composite.
+
+```{r desc-contact-opp}
+features_sec |>
+  group_by(nom_distrito) |>
+  summarise(
+    mean_contact   = mean(contact_opportunity, na.rm = TRUE),
+    median_contact = median(contact_opportunity, na.rm = TRUE),
+    n_secciones    = n()
+  ) |>
+  arrange(desc(mean_contact)) |>
+  head(10)
+
+features_sec |>
+  arrange(contact_opportunity) |>
+  select(cod_seccio, nom_distrito, nom_barrio, contact_opportunity) |>
+  head(10)
+```
+
+Here, it is verified that the accessibility, distance to parks, and contact opportunity variables have no NA's
+
+```{r na-check-access-contact}
+sum(is.na(features_sec$accessibility))
+sum(is.na(features_sec$dist_park))
+sum(is.na(features_sec$contact_opportunity))
+```
+
+------------------------------------------------------------------------
+
+# 6. OUTCOME CONSTRUCTION: RECLASSIFY POINTS INTO GÓMEZ-VARO et al.'s 17 CATEGORIES {data-link="6. OUTCOME CONSTRUCTION: RECLASSIFY POINTS INTO GÓMEZ-VARO et al.'s 17 CATEGORIES"}
+
+Here, the outcome variable of retail and facility diversity (CFMIX) is constructed. There are two parallel reclassifications: the commercial registry and the public facility dataset. These are combined into a unified point dataset, then aggregated to compute CFMIX per section.
+
+## 6.1 Define Varo crosswalk function for commercial registry
+
+Gómez-Varo et al. (2024) classify Barcelona activity points into 17 categories: health and social assistance, education, food retail, convenience goods (non-food), personal services, personal equipment, household equipment, repairing, cleaning and maintenance services, cultural facilities, sports, leisure, restaurant and bars, finance, real estate, motor vehicle goods and services, and others (p. 285).
+
+For comparability, the same 17 categories are used in the Madrid context. First, a crosswalk defines which existing CNAE description in the commercial registry file belongs to which of the original 17 categories. To do this, a LLM (Claude Opus 4.7) was employed to recommend the mappings to the original categories, which were then reconfirmed by a human check. The original Table S1 in Gómez-Varo et al.'s supplemental materials was referenced.
+
+Excluded categories include warehouses, factories, those without a listed activity, construction, wholesale trade, religious organizations, touristic housing (already captured with INE data), energy production, temporal agencies, gambling rooms, etc. The goal is to retain those street-facing businesses which are comparable to the Barcelona analysis.
+
+```{r varo-crosswalk-fn}
+classify_varo <- function(epigrafe) {
+  epi <- toupper(epigrafe)
+  
+  # prompted Claude Opus 4.7 with Varo's Table S1.
+  # Every reclassification vs. a naive mapping is justified by S1 in a comment.
+  
+  case_when(
+    # ===================== DROP — outside Varo's scope =====================
+    str_detect(epi, "VALOR NULO|SIN ACTIVIDAD|SIN ASIGNAR|LOCAL SIN")     ~ NA_character_,
+    str_detect(epi, "^COMERCIO AL POR MAYOR|^COMERCIO AL MAYOR")          ~ NA_character_,
+    str_detect(epi, "^FABRICACION|^CONFECCION|^INDUSTRIA|^METALURGIA|^PROCESADO|^ELABORACION") ~ NA_character_,
+    str_detect(epi, "ALMACEN|DEPOSITO Y ALMACEN|ALMACENAMIENTO")          ~ NA_character_,
+    str_detect(epi, "^TRANSPORTE|^ACTIVIDADES ANEXAS AL TRANSPORTE")      ~ NA_character_,
+    str_detect(epi, "^CONSTRUCCION|^PROMOCION INMOBILIARIA|^ACABADO DE EDIF|^DEMOLICION|^INSTALACIONES ELECTRICAS") ~ NA_character_,
+    str_detect(epi, "^OTRAS ACTIVIDADES DE CONSTRUCCION|^INGENIERIA CIVIL") ~ NA_character_,
+    str_detect(epi, "CARPINTERIA Y EBANISTERIA")                          ~ NA_character_,
+    str_detect(epi, "ADMINISTRACION PUBLICA|ORGANIZACIONES POLITICAS|EXTRATERRITORIALES|SOCIEDADES HOLDING") ~ NA_character_,
+    str_detect(epi, "ORGANIZACIONES RELIGIOSAS")                          ~ NA_character_,
+    str_detect(epi, "VIVIENDAS TURÍSTICAS|VIVIENDAS TURISTICAS")          ~ NA_character_,
+    str_detect(epi, "PRODUCCION.*ENERGIA|CAPTACION.*AGUA|RECOGIDA.*AGUAS|RECOGIDA.*RESIDUOS|DESCONTAMINACION") ~ NA_character_,
+    str_detect(epi, "EXPLOTACIONES AGRICOLAS|EXPLOTACIONES GANADERAS|SILVICULTURA|EXTRACTIVAS")  ~ NA_character_,
+    str_detect(epi, "^EDICION|^ARTES GRAFICAS|IMPRENTA|SERIGRAFIA|ENCUADERNACION|REPRODUCCION DE SOPORTES") ~ NA_character_,
+    str_detect(epi, "^ACTIVIDADES DE PROGRAMACION Y EMISION|^ACTIVIDADES CINEMATOGRAFICAS.*PRODUCCION|ACTIVIDADES CINEMATOGRAFICAS, DE VIDEO|GRABACION DE SONIDO|EDICION MUSICAL|EDICION DE PROGRAMAS|SOCIEDADES PROTECTORAS") ~ NA_character_,
+    str_detect(epi, "INTERMEDIARIOS DEL COMERCIO|INTERMEDIARIO DEL COMERCIO|INTERMEDIACION EN OPERACIONES") ~ NA_character_,
+    str_detect(epi, "^ACTIVIDADES DE APOYO|EMPRESAS DE TRABAJO TEMPORAL|AGENCIAS DE COLOCACION|AGENCIAS DE COBROS|ENVASADO Y EMPAQUETADO") ~ NA_character_,
+    str_detect(epi, "ACTIVIDADES DE LAS SEDES CENTRALES|CONSULTORIA DE GESTION|GESTION DE FONDOS|ARRENDAMIENTO DE LA PROPIEDAD|REASEGUROS|INVERSION COLECTIVA") ~ NA_character_,
+    str_detect(epi, "ALQUILER MAQUINARIA|ALQUILER DE BIENES INMOBILIARIOS POR CUENTA|COMPRAVENTA DE BIENES INMOBILIARIOS POR CUENTA") ~ NA_character_,
+    str_detect(epi, "AUTOSERVICIO DE RESTAURACION|ESTABLECIMIENTO DE RESTAURACION MOVIL|SERVICIOS DE PREPARACIÓN DE COMIDAS EN HOSPITALES|SERVICIOS DE COMEDOR") ~ NA_character_,
+    str_detect(epi, "INVESTIGACION Y DESARROLLO|ACTIVIDADES DE INVESTIGACION|CENTROS DE LLAMADAS|TRABAJO TEMPORAL|AGENCIAS DE NOTICIAS|SEGURIDAD PRIVADA|SISTEMAS DE SEGURIDAD") ~ NA_character_,
+    str_detect(epi, "^ACTIVIDADES ASOCIATIVAS|OTRAS ACTIVIDADES ASOCIATIVAS|COLEGIOS MAYORES|RESIDENCIAS DE ESTUDIANTES")  ~ NA_character_,
+    str_detect(epi, "^ACTIVIDADES ADMINISTRATIVAS Y AUXILIARES")          ~ NA_character_,
+    str_detect(epi, "APARCAMIENTO")                                       ~ NA_character_,
+    str_detect(epi, "POMPAS FUNEBRES")                                    ~ NA_character_,
+    # Gambling/gaming venues dropped (S1 "Leisure" = retail shops, not gambling; no Varo home).
+    str_detect(epi, "SALONES DE RECREO|CENTROS DE JUEGOS|JUEGOS DE AZAR|BINGO|CASINO|TRAGAPERRAS")  ~ NA_character_,
+    # Professional / legal / consulting / technical offices dropped (S1 "Others" is narrow).
+    str_detect(epi, "ACTIVIDADES JURIDICAS|CONTABILIDAD|ASESORIA|DESPACHO PROFESIONAL|ARQUITECTURA E INGENIERIA|OTRAS ACTIVIDADES PROFESIONALES|DISEÑO ESPECIALIZADO|PROGRAMACION Y CONSULTORIA") ~ NA_character_,
+    # Telecom SERVICES dropped (not in S1). Telephony RETAIL -> household below.
+    str_detect(epi, "^TELECOMUNICACIONES|SERVICIOS DE INFORMACION")       ~ NA_character_,
+    # Courier / postal dropped (not in S1's narrow "Others").
+    str_detect(epi, "SERVICIOS DE MENSAJERIA|ACTIVIDADES POSTALES|POSTALES Y DE CORREOS") ~ NA_character_,
+    
+    # ===================== HEALTH AND SOCIAL ASSISTANCE (cat. 1) =====================
+    # S1: primary care centres, medical consultations, hospitals, health stores (orthopaedic).
+    # Pharmacy -> convenience_goods (S1). Veterinary -> others (S1).
+    str_detect(epi, "CONSULTA|DESPACHO DE FISIOTERAPEUTAS|DESPACHO MEDICO|DESPACHO DE PROTESICOS|DESPACHO DE OPTICOS|DESPACHO DE PODOLOGOS|DESPACHO DE DIETISTAS|DESPACHO DE DIESTISTAS|DESPACHO DE ESTOMATOLOGO") ~ "health",
+    str_detect(epi, "FISIOTERAPEUTA|ACTIVIDADES SANITARIAS|ACTIVIDADES HOSPITALARIAS|CLINICAS MEDICAS") ~ "health",
+    str_detect(epi, "SERVICIOS PARASANITARIOS|ARTICULOS ORTOPEDICOS|INSTRUMENTOS MEDICOS Y ORTOPEDICOS") ~ "health",
+    str_detect(epi, "ASISTENCIA EN ESTABLECIMIENTOS RESIDENCIALES|SERVICIOS SOCIALES SIN ALOJAMIENTO|OTROS ACTIVIDADES DE SERVICIOS SOCIALES|CENTROS DE CUIDADO INFANTIL") ~ "health",
+    
+    # ===================== EDUCATION (cat. 2) =====================
+    str_detect(epi, "INSTITUTOS O CENTROS CAPILARES")                     ~ "personal_services",  # hair clinics, not schools
+    str_detect(epi, "^EDUCACION|ESCUELAS INFANTILES|CENTRO DE INFANTIL|CENTRO PRIV|CENTRO PUBLICO|CENTROS PRIVADOS|CENTROS PUBLICOS DE EDUCACION") ~ "education",
+    str_detect(epi, "ENSEÑANZA DE IDIOMAS|ENSEÑANZA NO REGLADA|EDUCACION DE PERSONAS ADULTAS|EDUCACION DE ADULTOS|CENTRO DE EDUCACION|CEPA|AUTOESCUELA") ~ "education",
+    str_detect(epi, "FORMACION OCUPACIONAL")                              ~ "education",
+    str_detect(epi, "CENTRO.*PRIMARIA.*SECUNDARIA|BACHILLERATO.*PRIVADO") ~ "education",
+    
+    # ===================== RESTAURANTS, BARS & HOSPITALITY (cat. 13) =====================
+    # S1: cafeterias, bars, restaurants, ice-cream, musical bars, pubs, clubs, hospitality.
+    # Lodging kept here per S1 "hospitality"
+    str_detect(epi, "^BAR |^BAR$|^BARES|^CAFETERIA|^RESTAURANTE|^RESTAURANTES|TABERNA|CHOCOLATERIA|CAFE ESPECTACULO|CIBER-CAFE") ~ "restaurants_bars",
+    str_detect(epi, "BAR RESTAURANTE|BAR CON COCINA|BAR SIN COCINA|BAR ESPECIAL|RESTAURANTES DE COMIDA RAPIDA") ~ "restaurants_bars",
+    str_detect(epi, "DISCOTECAS|SALAS DE BAILE|SALAS DE FIESTA|SALONES DE BANQUETES") ~ "restaurants_bars",
+    str_detect(epi, "^HOTEL|^HOSTAL|^PENSION|APART-HOTEL|CASAS DE HUESPEDES|ALBERGUES JUVENILES") ~ "restaurants_bars",
+    str_detect(epi, "OTROS SERVICIOS DE COMIDAS")                         ~ "restaurants_bars",
+    
+    # ===================== PERSONAL SERVICES (cat. 5) =====================
+    # S1: beauty salon, hair salon, barbershop, dry cleaner and laundry.
+    # locutorios kept here (no clean S1 home; immigrant-commerce signal for H5 — document).
+    str_detect(epi, "PELUQUERIA|CENTRO DE ESTETICA|INSTITUTO DE BELLEZA|FOTODEPILACION|BRONCEADO|CENTROS DE TATUAJE|SAUNAS|BALNEARIOS|SPA URBANOS|CAPILARES") ~ "personal_services",
+    str_detect(epi, "OTROS SERVICIOS PERSONALES|OTRAS SERVICIOS PERSONALES|LOCUTORIOS|SEX-SHOP|EXHIBICIONES EROTICAS") ~ "personal_services",
+    
+    # ===================== CULTURAL FACILITIES (cat. 10) =====================
+    # S1: public library, cultural centres, museums, archives, exhibition halls, theatre, cinema.
+    # Placed before leisure/household so a cinema VENUE isn't mistaken for retail.
+    str_detect(epi, "BIBLIOTECAS|ARCHIVOS, MUSEOS|TEATRO|ACTIVIDADES DE CREACION|GALERIAS DE ARTE|SALA DE EXPOSICIONES|^ACTIVIDADES CINEMATOGRAFICAS$|EXHIBICION CINEMATOGRAFICA|AUDITORIO|CENTRO CULTURAL") ~ "cultural",
+    
+    # ===================== LEISURE (cat. 12) — RETAIL =====================
+    # S1: music shops, toy shops, book shops, art shops, stationary.
+    # The combined "PERIODICOS, REVISTAS Y ARTICULOS DE PAPELERIA" is sent here (S1 lists
+    # stationery under leisure).
+    str_detect(epi, "PERIODICOS, REVISTAS Y ARTICULOS DE PAPELERIA|PAPELERIA") ~ "leisure",
+    str_detect(epi, "COMERCIO AL POR MENOR DE LIBROS|^LIBROS|VENTA.*LIBROS")   ~ "leisure",
+    str_detect(epi, "JUEGOS Y JUGUETES")                                  ~ "leisure",
+    str_detect(epi, "INSTRUMENTOS MUSICALES")                             ~ "leisure",
+    str_detect(epi, "MATERIAL FOTOGRAFICO Y FOTOGRAFIA|MATERIAL FOTOGRAFICO") ~ "leisure",
+    str_detect(epi, "VIDEOCLUB|ARTICULOS DE ARTE")                        ~ "leisure",
+    str_detect(epi, "ORGANIZACION DE CONVENCIONES")                       ~ "leisure",
+    
+    # ===================== FOOD RETAIL (cat. 3) =====================
+    # S1: convenience stores, small specialized stores, bakeries, supermarkets.
+    str_detect(epi, "COMERCIO AL POR MENOR.*ALIMENTICIOS|COMERCIO AL POR MENOR.*PANADERIA|COMERCIO AL POR MENOR.*BOLLERIA") ~ "food_retail",
+    str_detect(epi, "COMERCIO AL POR MENOR.*FRUTAS Y HORTALIZAS|COMERCIO AL POR MENOR.*PESCADOS|COMERCIO AL POR MENOR.*MARISCOS|COMERCIO AL POR MENOR.*CARNICERIA|COMERCIO AL POR MENOR.*CHARCUTERIA") ~ "food_retail",
+    str_detect(epi, "COMERCIO AL POR MENOR.*AVES.*HUEVOS|COMERCIO AL POR MENOR.*CONGELADOS|COMERCIO AL POR MENOR.*LECHE|COMERCIO AL POR MENOR.*FRUTOS SECOS") ~ "food_retail",
+    str_detect(epi, "COMERCIO AL POR MENOR.*PASTELERIA|COMERCIO AL POR MENOR.*HELADOS|COMERCIO AL POR MENOR.*VINOS|COMERCIO AL POR MENOR.*BACALAO|COMERCIO AL POR MENOR.*CASQUERIA") ~ "food_retail",
+    str_detect(epi, "COMERCIO AL POR MENOR.*GOLOSINAS|COMERCIO AL POR MENOR.*CAFE|COMERCIO AL POR MENOR.*MASAS Y PATATAS") ~ "food_retail",
+    str_detect(epi, "TIENDA DE CONVENIENCIA|MERCADO|MERCADILLOS|PUESTO DEL MERCADO|SITUADOS:.*HELADOS|SITUADOS:.*CHURROS") ~ "food_retail",
+    str_detect(epi, "PLATOS PREPARADOS")                                  ~ "food_retail",
+    str_detect(epi, "ESTABLECIMIENTOS NO ESPECIALIZADOS, CON PREDOMINIO EN PRODUCTOS ALIMENTICIOS") ~ "food_retail",
+    
+    # ===================== CONVENIENCE GOODS — non-food (cat. 4) =====================
+    # S1: drugstore, perfumery, PHARMACY, herbalist, TOBACCONIST, FUEL STATION.
+    str_detect(epi, "FARMACIA|PARAFARMACEUTICOS")                         ~ "convenience_goods",
+    str_detect(epi, "HERBOLARIO")                                         ~ "convenience_goods",
+    str_detect(epi, "TABACOS Y ARTICULOS DE FUMADOR|^TABACOS")            ~ "convenience_goods",
+    str_detect(epi, "COMBUSTIBLE PARA LA AUTOMOCION")                     ~ "convenience_goods",  # S1 = fuel station
+    str_detect(epi, "PRODUCTOS DE DROGUERIA")                             ~ "convenience_goods",
+    str_detect(epi, "PRECIO UNICO, BAZARES")                              ~ "convenience_goods",
+    str_detect(epi, "ESTABLECIMIENTOS NO ESPECIALIZADOS, SIN PREDOMINIO") ~ "convenience_goods",
+    
+    # ===================== PERSONAL EQUIPMENT (cat. 6) =====================
+    # S1: clothing, shoe shops, haberdashery, jewellery shop, watchmaking.
+    str_detect(epi, "PRENDAS DE VESTIR|CALZADO Y ARTICULOS DE CUERO|JOYAS, RELOJERIA|JOYAS|RELOJERIA|BISUTERIA") ~ "personal_equipment",
+    str_detect(epi, "PERFUMERIA Y COSMETICA|MATERIAL DE OPTICA|ARTICULOS DEPORTIVOS|ARTICULOS DE SEGUNDA MANO|COMPLEMENTOS|SITUADOS:.*COMPLEMENTOS") ~ "personal_equipment",
+    str_detect(epi, "ARTICULOS DE PERFUMERIA")                            ~ "personal_equipment",
+    
+    # ===================== HOUSEHOLD EQUIPMENT (cat. 7)  =====================
+    # S1: appliance store, mattress stores, home decoration, household supplies, flower shops.
+    # Telephony RETAIL kept here. Books/toys/music/stationery/photo already taken by leisure.
+    str_detect(epi, "MUEBLES|TEXTILES PARA EL HOGAR|ELECTRODOMESTICOS|MATERIAL ELECTRICO|MATERIAL ELECTRONICO|EQUIPOS O APARATOS AUDIOVISUALES|PRODUCTOS AUDIOVISUALES") ~ "household_equipment",
+    str_detect(epi, "MENAJE DEL HOGAR|COLCHONERIA|APARATOS DE ILUMINACION|ARTICULOS DE FERRETERIA|MATERIALES DE CONSTRUCCION|TIENDAS DE BRICOLAJE") ~ "household_equipment",
+    str_detect(epi, "ARTICULOS DE USO DOMESTICO|ARTICULOS NUEVOS|TELEFONIA Y TELECOMUNICACIONES|PRODUCTOS INFORMATICOS") ~ "household_equipment",
+    str_detect(epi, "ALFOMBRAS, MOQUETAS|PUERTAS, VENTANAS|MUEBLES DE COCINA|SANEAMIENTOS|TAPICERIA") ~ "household_equipment",
+    str_detect(epi, "MAQUINAS EXPENDEDORAS|CORRESPONDENCIA, INTERNET")    ~ "household_equipment",
+    str_detect(epi, "FLORES Y PLANTAS|SEMILLAS|SITUADOS:.*FLORES")        ~ "household_equipment",
+    str_detect(epi, "ANIMALES DE COMPAÑIA|ALIMENTOS PARA ANIMALES")      ~ "household_equipment",  # pet retail: no clean S1 home; document
+    str_detect(epi, "SELLOS, MONEDAS|ARMAS|EMBARCACIONES DE RECREO|MAQUINARIA Y EQUIPOS DE OFICINA|BICICLETAS") ~ "household_equipment",
+    
+    # ===================== REPAIRING (cat. 8) =====================
+    # S1: repair shops on household appliances, mechanical workshops.
+    str_detect(epi, "REPARACION DE ORDENADORES|REPARACION DE OTROS EFECTOS|REPARACION DE CALZADO|REPARACION DE BICICLETAS|ARREGLO DE ROPA") ~ "repairing",
+    str_detect(epi, "MANTENIMIENTO Y REPARACION DE MAQUINARIA")           ~ "repairing",
+    
+    # ===================== CLEANING & MAINTENANCE SERVICES (cat. 9) =====================
+    # S1: washing services, cleaning services, lift maintenance.
+    str_detect(epi, "LAVADO Y LIMPIEZA|ACTIVIDADES DE LIMPIEZA|SERVICIOS A EDIFICIOS|SERVICIOS INTEGRALES A EDIFICIOS|JARDINERIA") ~ "cleaning_services",
+    
+    # ===================== SPORTS (cat. 11) =====================
+    # S1: sports centres, fitness centres.
+    str_detect(epi, "GIMNASIO|CLUBES DEPORTIVOS|GESTION DE INSTALACIONES DEPORTIVAS|PISCINAS|ACTIVIDADES DEPORTIVAS") ~ "sports",
+    
+    # ===================== FINANCES (cat. 14) =====================
+    # S1: banks, insurance company offices, finance institutions.
+    str_detect(epi, "INTERMEDIACION MONETARIA|BANCO|CAJA DE AHORRO|SEGUROS|FONDOS DE PENSIONES|SERVICIOS FINANCIEROS|CAMBIO Y ENVIO DE MONEDA|ENTIDADES FINANCIERAS") ~ "finance",
+    
+    # ===================== REAL ESTATE (cat. 15) =====================
+    # S1: real estate agencies, services of estate agencies.
+    str_detect(epi, "ACTIVIDADES INMOBILIARIAS")                          ~ "real_estate",
+    
+    # ===================== MOTOR VEHICLE GOODS (cat. 16) =====================
+    # S1: concessionaires, motorcycle shops, car renting. (Fuel station -> convenience_goods.)
+    str_detect(epi, "VENTA Y REPARACION DE VEHICULOS|TALLER DE REPARACION DE AUTOMOVILES|REPARACION DE MOTOCICLETAS|VENTA DE MOTOCICLETAS") ~ "motor_vehicle",
+    str_detect(epi, "COMERCIO DE VEHICULOS|RESPUESTOS Y ACCESORIOS DE VEHICULOS|ALQUILER DE VEHICULOS|TALLER DE MONTAJE") ~ "motor_vehicle",
+    str_detect(epi, "MANTENIMIENTO Y REPARACION DE VEHICULOS DE MOTOR")   ~ "motor_vehicle",
+    
+    # ===================== OTHERS (cat. 17) — narrow per S1 =====================
+    # S1: travel agencies, photography shops, animal clinics.
+    str_detect(epi, "VETERINARIA|VETERINARIO|TRATAMIENTO HIGIENICO DE ANIMALES|CLINICA VETERINARIA|CONSULTORIO VETERINARIO|HOSPITALES VETERINARIOS") ~ "others",
+    str_detect(epi, "AGENCIAS DE VIAJES|OPERADORES TURISTICOS")           ~ "others",
+    str_detect(epi, "^SERVICIOS FOTOGRAFICOS$|ACTIVIDADES DE FOTOGRAFIA") ~ "others",
+    
+    TRUE                                                                  ~ NA_character_
+  )
+}
+```
+
+## 6.2 Apply Crosswalk to Commercial Registry
+
+The cross walk is applied to the commercial registry data.
+
+```{r apply-crosswalk-locales}
+locales_classified <- locales |>
+  filter(desc_situacion_local == "Abierto") |>
+  mutate(
+    cod_seccio = sprintf("%05d", as.integer(id_seccion_censal_local)),
+    varo_cat   = classify_varo(desc_epigrafe)
+  )
+
+locales_classified |> count(varo_cat, sort = TRUE)
+
+unclassified <- locales_classified |>
+  filter(is.na(varo_cat)) |>
+  count(desc_epigrafe, sort = TRUE)
+
+print(unclassified, n = 50)
+```
+
+NA's are examined, as they are a large portion of the dataset.
+
+```{r na-cfmix-check}
+# epígrafes with NA
+unclassified <- locales_classified |>
+  filter(is.na(varo_cat)) |>
+  count(desc_epigrafe, sort = TRUE)
+
+# NAs concentration in epígrafes
+unclassified |>
+  mutate(pct = round(n / sum(n) * 100, 1)) |>
+  head(40) |>
+  print(n = 40)
+```
+
+Most of these NA values are legitimate unknowns, or those that don't map to the original Barcelona categories. While the legitimate unknowns could potential be recovered by examining the premises name if listed, this process would risk compromising the data integrity as they might not be functioning anymore, and publicly available data sets may experience slow removal times for these businesses.
+
+## 6.3 Facilities Crosswalk and Supplement
+
+The same crosswalk methodology is applied to the public facilities data.
+
+```{r crosswalk-facility}
+crosswalk_equip <- tribble(
+  ~tipo_short,                                       ~varo_cat,
+  # Education
+  "ColegiosPublicos",                                "education",
+  "EscuelasInfantilesPublicas",                      "education",
+  "InstitutosEnseñanzaSecundaria",                   "education",
+  "CentrosFormacionProfesionalPublicos",             "education",
+  "CentrosEducacionAdultos",                         "education",
+  "Facultades",                                      "education",
+  "EscuelasUniversitarias",                          "education",
+  "CentrosPublicosEducacionEspecial",                "education",
+  "OtrosCentrosUniversitarios",                      "education",
+  "CentrosEducacion",                                "education",
+  "CentrosFormacionOcupacional",                     "education",
+  # Health
+  "CentrosSalud",                                    "health",
+  "CentrosDiaMayores",                               "health",
+  "HospitalesClinicasSanatorios",                    "health",
+  "CentrosDiasPersonasDiscapacidad",                 "health",
+  "CentrosOcupacionalesPersonasDiscapacidad",        "health",
+  "CentrosServiciosSociales",                        "health",
+  "ResidenciasApartamentosMayores",                  "health",
+  "CentrosAtencionSocial",                           "health",
+  "CentrosPrevencionEnfermedades",                   "health",
+  "CentrosSaludMental",                              "health",
+  "CentrosAtencionTemprana",                         "health",
+  "CentrosAtencionSocialPersonasDiscapacidad",       "health",
+  "CentrosEspecialidadesMedicas",                    "health",
+  "CentrosRehabilitacionPsicosocial",                "health",
+  "CentrosAsistenciaDrogodependientes",              "health",
+  "ComedoresSociales",                               "health",
+  "CentrosAtencionSocialIntegracionInmigrantes",     "health",
+  "CentrosOrientacionAtencionInfancia",              "health",
+  "ResidenciasPersonasDiscapacidad",                 "health",
+  "AlberguesSocialesCentrosAcogida",                 "health",
+  "CentrosOrientacionAtencionFamilia",               "health",
+  "CentrosOrientacionValoracion",                    "health",
+  "CentrosAtencionSocialMujeres",                    "health",
+  "OtrosCentrosMedicos",                             "health",
+  "CentrosMayores",                                  "health",
+  # Cultural
+  "CentrosCulturales",                               "cultural",
+  "BibliotecasPublicas",                             "cultural",
+  "Museos",                                          "cultural",
+  "AuditoriosSalasConcierto",                        "cultural",
+  "BibliotecasPatrimoniales",                        "cultural",
+  "SalasExposiciones",                               "cultural",
+  "BibliotecasEspecializadasUniversitarias",         "cultural",
+  "ArchivosCentrosDocumentacion",                    "cultural",
+  "Teatros",                                         "cultural",
+  "FundacionesCulturales",                           "cultural",
+  "Bibliometroybibliored",                           "cultural",
+  "MonumentosEdificiosArtisticos",                   "cultural",
+  "Planetarios",                                     "cultural",
+  "SalasEstudioLectura",                             "cultural",
+  # Sports
+  "InstalacionesDeportivasBasicas",                  "sports",
+  "CamposEstadiosFutbol",                            "sports",
+  "PistasPatinaje",                                  "sports",
+  "Frontones",                                       "sports",
+  "PistasTenisBadminton",                            "sports",
+  "Piscinas",                                        "sports",
+  "PistasPadel",                                     "sports",
+  "CircuitosFooting",                                "sports",
+  "CircuitosCiclismo",                               "sports",
+  "CentrosEspaciosDeporte",                          "sports",
+  "CanchasBaloncesto",                               "sports",
+  "CamposGolf",                                      "sports",
+  "CamposHockey",                                    "sports",
+  "CentrosAltoRendimientoDeportivo",                 "sports",
+  "Hipodromos",                                      "sports",
+  "Rocodromo",                                       "sports",
+  # Leisure
+  "ParquesJardines",                                 "leisure",
+  "ParquesHistoricos",                               "leisure",
+  "ParquesForestales",                               "leisure",
+  "ParquesTematicosOcio",                            "leisure",
+  "ZoosAcuarios",                                    "leisure",
+  "ColeccionesBotanicas",                            "leisure",
+  "RecintosFeriales",                                "leisure",
+  # Food retail
+  "Mercados",                                        "food_retail",
+  "MercadillosViaPublica",                           "food_retail"
+)
+```
+
+The crosswalk is applied and the facility data is filtered to records with coordinates.
+
+```{r apply-crosswalk-facility}
+equip_supplement <- equip |>
+  mutate(tipo_short = sub(".*/", "", tipo)) |>
+  inner_join(crosswalk_equip, by = "tipo_short") |>
+  filter(!is.na(coordenada_x), !is.na(coordenada_y))
+
+nrow(equip_supplement)
+table(equip_supplement$varo_cat)
+```
+
+## 6.4 Spatial Join: Facility Points to Sections
+
+Facilities are spatially joined to each section.
+
+```{r facility-to-seccion}
+equip_sf <- equip_supplement |>
+  st_as_sf(coords = c("coordenada_x", "coordenada_y"), crs = 25830)
+
+equip_in_sec <- st_join(
+  equip_sf,
+  secciones_dedup[, "cod_seccio"],
+  join = st_within
+) |>
+  st_drop_geometry() |>
+  filter(!is.na(cod_seccio)) |>
+  select(cod_seccio, varo_cat)
+
+nrow(equip_in_sec)
+```
+
+## 6.5 Combine into Unified Point Dataset
+
+The newly classified points are combined into a new dataset.
+
+```{r unify-points}
+locales_for_cfmix <- locales_classified |>
+  filter(!is.na(varo_cat)) |>
+  select(cod_seccio, varo_cat)
+
+all_points <- bind_rows(
+  locales_for_cfmix |> mutate(source = "censo"),
+  equip_in_sec |> mutate(source = "equipamientos")
+)
+
+nrow(all_points)
+table(all_points$source)
+table(all_points$varo_cat)
+```
+
+------------------------------------------------------------------------
+
+# 7. COMPUTE CFMIX OUTCOME {data-link="7. COMPUTE CFMIX OUTCOME"}
+
+Following the Barcelona analysis calculation, the diversity index (CFMIX) is Shannon entropy normalized by a log denominator, bounded \[0, 1\].
+
+Two versions are computed for comparison, with the primary outcome being `cfmix_fixed`.
+
+- `cfmix`: Also known as Pielou evenness. This is the Shannon H normalized by `ln(n_categories present in the tract)`. This is "pure" evenness, but it is negatively related to richness, which inverts the intended meaning of commercial diversity and piles values against the upper bound.
+- `cfmix_fixed`: The Gómez-Varo et al. specification. This is the Shannon H normalized by `ln(N_VARO)`, where `N_VARO` is the fixed total size of the category system (17). The formula used in the Barcelona analysis is : `-1 * (sum(p*ln(p)) / ln(n))` , where n = is the total number of activity types (in this case, 17). Therefore, this indicator rises sensibly with richness, and removes the boundary pile-up at 1. `cfmix_fixed` is used as the primary outcome.
+
+The CFMIX (Pielou-normalized Shannon over 17 categories) per section is calculated.
+
+```{r compute-cfmix}
+N_VARO <- all_points |> filter(!is.na(varo_cat)) |> distinct(varo_cat) |> nrow()
+stopifnot(N_VARO >= 16) 
+message("N_VARO (fixed denominator) = ", N_VARO)
+
+sec_cat_counts <- all_points |>
+  count(cod_seccio, varo_cat, name = "n")
+
+cfmix_sec <- sec_cat_counts |>
+  group_by(cod_seccio) |>
+  mutate(
+    total = sum(n),
+    p     = n / total
+  ) |>
+  summarise(
+    total_points  = first(total),
+    n_categories  = n_distinct(varo_cat),
+    shannon_h     = -sum(p * log(p)),
+    # pielou evenness (per-tract denominator) for comparison
+    cfmix         = ifelse(n_categories > 1, shannon_h / log(n_categories), 0),
+    # fixed 17 denominator as primary outcome
+    cfmix_fixed   = shannon_h / log(N_VARO),
+    simpson_d     = 1 - sum(p^2),
+    .groups       = "drop"
+  )
+
+summary(cfmix_sec$cfmix)
+summary(cfmix_sec$cfmix_fixed)
+nrow(cfmix_sec)
+```
+
+## 7.1 Commercial Only CFMIX
+
+As a robustness check, a second version of each diversity indicator are calculated which examines only retail diversity. (indicated by the "comm" suffix). These index outcomes are marked with the suffix `_comm`. These were calculated but not used in the writing our analysis of the final work. They are only included here as exploratory data analysis and documentation.
+
+```{r comm-only-point-data}
+all_points_comm <- locales_classified |>
+  filter(!is.na(varo_cat)) |>
+  select(cod_seccio, varo_cat)
+
+nrow(all_points_comm)
+table(all_points_comm$varo_cat)
+```
+
+```{r comm-only-per-section-per-cat}
+sec_cat_counts_comm <- all_points_comm |>
+  count(cod_seccio, varo_cat, name = "n")
+
+cfmix_sec_comm <- sec_cat_counts_comm |>
+  group_by(cod_seccio) |>
+  mutate(
+    total = sum(n),
+    p     = n / total
+  ) |>
+  summarise(
+    total_points_comm  = first(total),
+    n_categories_comm  = n_distinct(varo_cat),
+    shannon_h_comm     = -sum(p * log(p)),
+    # pielou evenness for comparison
+    cfmix_comm = ifelse(n_categories_comm > 1,
+                                shannon_h_comm / log(n_categories_comm),
+                                0),
+    # fixed 17 
+    cfmix_comm_fixed  = shannon_h_comm / log(N_VARO),
+    simpson_d_comm = 1 - sum(p^2),
+    .groups = "drop"
+  )
+
+summary(cfmix_sec_comm$cfmix_comm)
+summary(cfmix_sec_comm$cfmix_comm_fixed)
+nrow(cfmix_sec_comm)
+```
+
+Here, activity share columns are computed, representing the percentage of each section when only examining retail activities. .
+
+```{r activity-share-comm-only}
+activity_shares_comm <- sec_cat_counts_comm |>
+  group_by(cod_seccio) |>
+  mutate(pct = n / sum(n) * 100) |>
+  ungroup() |>
+  select(cod_seccio, varo_cat, pct) |>
+  pivot_wider(
+    names_from   = varo_cat,
+    names_prefix = "pct_comm_",
+    values_from  = pct,
+    values_fill  = 0
+  )
+
+glimpse(activity_shares_comm)
+```
+
+These new commercial-only features are joined onto features_sec.
+
+```{r join-comm-only-features}
+features_sec <- features_sec |>
+  left_join(cfmix_sec_comm, by = "cod_seccio") |>
+  left_join(activity_shares_comm, by = "cod_seccio")
+
+sum(is.na(features_sec$cfmix_comm))
+summary(features_sec$cfmix_comm)
+```
+
+## 7.2 Activity-share Columns
+
+Here, the activity shares for each of the original 17 categories for the complete dataset is compute per-section. These are used for activity share analysis and Barcelona comparison in the final work.
+
+```{r activity-shares}
+activity_shares <- sec_cat_counts |>
+  group_by(cod_seccio) |>
+  mutate(pct = n / sum(n) * 100) |>
+  ungroup() |>
+  select(cod_seccio, varo_cat, pct) |>
+  pivot_wider(
+    names_from  = varo_cat,
+    names_prefix = "pct_",
+    values_from  = pct,
+    values_fill  = 0
+  )
+
+glimpse(activity_shares)
+```
+
+## 7.3 Join CFMIX Outcome onto features_sec
+
+Here, the CFMIX outcome and activity shares are joined to the final dataset.
+
+```{r join-cfmix}
+features_sec <- features_sec |>
+  left_join(cfmix_sec, by = "cod_seccio") |>
+  left_join(activity_shares, by = "cod_seccio")
+
+sum(is.na(features_sec$cfmix))
+summary(features_sec$cfmix)
+```
+
+------------------------------------------------------------------------
+
+# 8. FINAL DATASET INSPECTION {data-link="8. FINAL DATASET INSPECTION"}
+
+`features_sec` now contains all original covariates. Here is the final glimpse and dimension check of the dataset.
+
+```{r final-inspection}
+glimpse(features_sec)
+nrow(features_sec)
+ncol(features_sec)
+```
+
+## 8.1 Save Analytical Dataset
+
+Here, features_sec is saved as both RDS and CSV in outputs/.
+
+```{r save-final}
+saveRDS(features_sec, here("outputs", "features_sec.rds"))
+write_csv(features_sec, here("outputs", "features_sec.csv"))
+```
+
+------------------------------------------------------------------------
+
+# 9. VISUALIZATION - EDA {data-link="9. VISUALIZATION - EDA"}
+
+## 9.1 CFMIX map
+
+A map of CFMIX by section with the district overlay.
+
+```{r cfmix-map, fig.width=10, fig.height=8}
+# build distritos overlay 
+distritos <- secciones_dedup |>
+  mutate(cod_distrito = substr(cod_seccio, 1, 2)) |>
+  group_by(cod_distrito) |>
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+# join CFMIX to spatial geometry 
+sec_map <- secciones_dedup |>
+  left_join(features_sec |> select(cod_seccio, cfmix_fixed), by = "cod_seccio")
+
+ggplot(sec_map) +
+  geom_sf(aes(fill = cfmix_fixed), color = NA) +
+  scale_fill_viridis_c(
+    option   = "magma",
+    name     = "CFMIX",
+    na.value = "grey20"
+  ) +
+  geom_sf(data = distritos, fill = NA, color = "white",
+          linewidth = 0.3, alpha = 0.4) +
+  labs(
+    title    = "Retail and Facility Diversity by Census Section",
+    subtitle = "Madrid — CFMIX (across 17 commercial and facility categories)",
+    caption  = "Source: Madrid City Council Open Data Portal"
+  ) +
+  theme_void(base_size = 12) +
+  theme(
+    plot.background   = element_rect(fill = "black", color = NA),
+    panel.background  = element_rect(fill = "black", color = NA),
+    legend.background = element_rect(fill = "black", color = NA),
+    legend.key        = element_rect(fill = "black", color = NA),
+    plot.title        = element_text(face = "bold", hjust = 0.02, color = "white"),
+    plot.subtitle     = element_text(color = "grey85", hjust = 0.02),
+    plot.caption      = element_text(color = "grey70"),
+    legend.title      = element_text(color = "white"),
+    legend.text       = element_text(color = "grey85")
+  )
+
+ggsave(here("outputs", "cfmix_map.png"),
+       width = 10, height = 8, dpi = 300, bg = "black")
+```
+
+## 9.2 CFMIX distribution
+
+Histogram of CFMIX distribution across all sections
+
+```{r cfmix-distribution}
+ggplot(features_sec, aes(x = cfmix_fixed)) +
+  geom_histogram(bins = 40, fill = "deepskyblue4", color = "white", alpha = 0.9) +
+  geom_vline(aes(xintercept = median(cfmix_fixed, na.rm = TRUE)),
+             linetype = "dashed", color = "grey20") +
+  labs(
+    title =  "CFMIX Distribution",
+    subtitle = paste0("Madrid Census Sections (n = ",
+                      sum(!is.na(features_sec$cfmix)), ")"),
+    x = "CFMIX Diversity Index",
+    y = "Number of Sections",
+    caption = "Source: Madrid City Council Open Data Portal"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## 9.3 Commercial ratio distribution
+
+Histogram of commercial_ratio distribution.
+
+```{r commercial-ratio-distribution}
+ggplot(features_sec, aes(x = commercial_ratio)) +
+  geom_histogram(bins = 40, fill = "deepskyblue4", color = "white", alpha = 0.9) +
+  geom_vline(aes(xintercept = median(commercial_ratio, na.rm = TRUE)),
+             linetype = "dashed", color = "grey20") +
+  labs(
+    title    = "Distribution of commercial ratio",
+    subtitle = paste0("Madrid Census Section (n = ",
+                      sum(!is.na(features_sec$commercial_ratio)), ")"),
+    x        = "Commercial Ratio (% commercial use / total constructed)",
+    y        = "Section Number",
+    caption  = "Source: Catastro CAT, Sede Electrónica del Catastro (January 2026)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+# 10. FINAL ANALYSIS BEFORE MODELING
+
+A final check of the sample sizes
+
+```{r}
+covars <- c("commercial_ratio", "densidad_pob", "accessibility",
+            "contact_opportunity", "ivu_agregado", "pct_viviendas_tur")
+
+audit <- tibble::tibble(
+  step = c("All sections (spine)",
+           "Has CFMIX (>=1 classified point)",
+           ">= 5 establishments  (descriptive sample)",
+           "+ complete clustering vars (cfmix, ivu, tourism)",
+           "+ complete regression covariates"),
+  n = c(
+    nrow(features_sec),
+    sum(!is.na(features_sec$cfmix_fixed)),
+    sum(!is.na(features_sec$cfmix_fixed) & features_sec$total_points >= 5),
+    features_sec |> filter(!is.na(cfmix_fixed), total_points >= 5) |>
+      tidyr::drop_na(cfmix_fixed, ivu_agregado, pct_viviendas_tur) |> nrow(),
+    features_sec |> filter(!is.na(cfmix_fixed), total_points >= 5) |>
+      tidyr::drop_na(all_of(covars)) |> nrow()
+  )
+) |> mutate(dropped = dplyr::lag(n) - n)
+print(audit)
+```
