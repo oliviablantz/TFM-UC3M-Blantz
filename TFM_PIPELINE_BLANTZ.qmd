@@ -68,6 +68,8 @@ library(broom)
 library(sfnetworks)
 library(tidygraph)
 library(osmdata)
+
+dir.create(here("outputs"), showWarnings = FALSE, recursive = TRUE)
 ```
 
 ------------------------------------------------------------------------
@@ -233,64 +235,37 @@ For computational ease, this file must be processed in chunks by parsing each on
 NOTE: Claude code aided in the creation of this section.
 
 ```{r load-parse-cat}
-cat_dir       <- here("DATA", "catastro", "28_U_23012026_CAT")
-type14_file   <- file.path(cat_dir, "28900_type14.txt")
+cat_dir <- here("DATA", "catastro", "28_U_23012026_CAT")
+cat_gz  <- file.path(cat_dir, "28900U_23012026.CAT.gz")
 
-if (!file.exists(type14_file)) {
-  cat_gz       <- file.path(cat_dir, "28900U_23012026.CAT.gz")
-  cat_unzipped <- file.path(cat_dir, "28900U_23012026.CAT")
-
-  if (!file.exists(cat_unzipped)) {
-    if (!file.exists(cat_gz)) {
-      stop("Cannot find CAT file at: ", cat_gz,
-           "\nMake sure you've downloaded and extracted the Catastro CAT zip.")
-    }
-    message("Decompressing CAT file (one-time, ~30 seconds)...")
-    system(paste0("gunzip -k '", cat_gz, "'"))
-  }
-
-  message("Filtering type 14 records (one-time, ~30 seconds)...")
-  system(paste0("grep '^14' '", cat_unzipped, "' > '", type14_file, "'"))
+if (!file.exists(cat_gz)) {
+  stop("Cannot find the Catastro source at: ", cat_gz,
+       "\nMake sure DATA.zip has been unzipped into the project root.")
 }
 
-if (!file.exists(type14_file)) {
-  stop("Type 14 prefilter file does not exist at: ", type14_file)
-}
-if (file.info(type14_file)$size == 0) {
-  stop("Type 14 prefilter file is empty: ", type14_file,
-       "\nThe grep step may have failed. Try running it manually in Terminal.")
-}
+chunk_size       <- 100000
+commercial_codes <- c("C", "G")
+building_acc     <- list()
 
-message("Type 14 file ready, size: ",
-        round(file.info(type14_file)$size / 1024^2, 1), " MB")
-
-#process in chunks
-chunk_size      <- 100000          # 100k lines per chunk
-commercial_codes <- c("C", "G") 
-
-# storage for incremental aggregation
-building_acc <- list()
-
-con <- file(type14_file, open = "r", encoding = "Latin1")
+con <- gzfile(cat_gz, open = "rt", encoding = "Latin1")
 
 repeat {
-  # read one chunk
   lines <- readLines(con, n = chunk_size, encoding = "Latin1")
   if (length(lines) == 0) break
-
-  # filter to Madrid municipio
-  lines <- lines[
-    substr(lines, 24, 25) == "28" &
-    substr(lines, 26, 28) == "900"
-  ]
+  
+  # keep type-14 records only (replaces `grep '^14'`)
+  lines <- lines[startsWith(lines, "14")]
   if (length(lines) == 0) next
-
-  # parse only the fields needed
+  
+  # keep Madrid municipio (28 / 900)
+  lines <- lines[substr(lines, 24, 25) == "28" &
+                   substr(lines, 26, 28) == "900"]
+  if (length(lines) == 0) next
+  
   ref_catastral <- str_trim(substr(lines, 31, 44))
   uso_destino   <- str_trim(substr(lines, 62, 64))
-  superficie_m2 <- as.numeric(str_trim(substr(lines, 86, 92))) / 100  # CAT stores surface with 2 implied decimals
-
-  # aggregate to building level
+  superficie_m2 <- as.numeric(str_trim(substr(lines, 86, 92))) / 100
+  
   chunk_df <- tibble(
     ref_catastral = ref_catastral,
     is_commercial = uso_destino %in% commercial_codes,
@@ -303,26 +278,17 @@ repeat {
       commercial_m2 = sum(superficie_m2[is_commercial]),
       .groups       = "drop"
     )
-
+  
   building_acc[[length(building_acc) + 1]] <- chunk_df
-
-  # show progress
-  message("Processed chunk ", length(building_acc),
-          " — ", format(length(building_acc) * chunk_size, big.mark=","),
-          " lines so far")
-
-  # at end free memory!
+  message("Processed chunk ", length(building_acc))
   rm(lines, ref_catastral, uso_destino, superficie_m2, chunk_df)
   gc(verbose = FALSE)
 }
-
 close(con)
 
 if (length(building_acc) == 0) {
-  stop("No type 14 records found for Madrid municipio (900). ",
-       "Check the file format and municipio code filter.")
+  stop("No type-14 records found for Madrid municipio (28/900).")
 }
-
 message("Read ", length(building_acc), " chunks total")
 ```
 

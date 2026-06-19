@@ -58,6 +58,7 @@ library(broom)
 library(car)
 
 set.seed(42)
+dir.create(here("outputs"), showWarnings = FALSE, recursive = TRUE)
 ```
 
 The modeling and mapping data is loaded.

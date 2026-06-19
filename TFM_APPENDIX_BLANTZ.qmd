@@ -914,6 +914,15 @@ figA2
 ## Figure A.3 MGWR coefficients map
 
 ```{r figa-mgwr-coeff-map}
+coef_vars <- c(
+  commercial_ratio    = "Commercial ratio",
+  densidad_pob        = "Population density",
+  accessibility       = "Accessibility",
+  contact_opportunity = "Contact opportunity",
+  ivu_agregado        = "Vulnerability (IVU)",
+  pct_viviendas_tur   = "Tourism"
+)
+
 coef_cols <- intersect(names(coef_vars), names(mgwr_sf))
 
 mk_panel <- function(col, title) {
@@ -971,8 +980,8 @@ if (!is.na(intercept_col)) {
     labs(caption = "Source: own elaboration.") +
     theme_madrid_paper()
 
-  save_fig(figA5, "figA_intercept_map.png", 12, 11)
-  figA5
+  save_fig(figA4, "figA_intercept_map.png", 12, 11)
+  figA4
 }
 ```
 
